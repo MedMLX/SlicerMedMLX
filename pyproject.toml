@@ -1,0 +1,43 @@
+[project]
+name = "slicer-medmlx"
+version = "0.1.0"
+description = "3D Slicer extension for running MedMLX segmentation and volumetry models on Apple Silicon"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.9"
+authors = [{ name = "Joseph Sandoval" }, { name = "Alfredo Sandoval Jr." }]
+dependencies = []
+
+[dependency-groups]
+dev = ["pyright==1.1.414", "pytest>=8.4,<10", "ruff>=0.13,<1"]
+
+[tool.pytest.ini_options]
+pythonpath = ["MedMLX"]
+testpaths = ["tests"]
+addopts = "--strict-config --strict-markers --import-mode=importlib"
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+src = ["MedMLX", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251", "TID252", "ANN401"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any" = { msg = "Use a precise type and parse untyped values at the boundary." }
+"typing_extensions.Any" = { msg = "Use a precise type and parse untyped values at the boundary." }
+
+[tool.pyright]
+include = ["MedMLX", "tests"]
+extraPaths = ["MedMLX"]
+stubPath = "typings"
+pythonVersion = "3.9"
+typeCheckingMode = "strict"
+enableTypeIgnoreComments = false
+reportUnnecessaryTypeIgnoreComment = "error"
+# Slicer/Qt/CTK/VTK are embedded C++ bindings provided by 3D Slicer at runtime.
+reportMissingModuleSource = "none"

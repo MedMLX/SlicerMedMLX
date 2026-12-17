@@ -1,0 +1,22 @@
+# Template extension index description for 3D Slicer (local/extension build).
+# Replace scmurl/iconurl when hosting from a published Git repository.
+
+# First-tier dependencies
+depends     NA
+
+# Source repository coordinates
+scm         git
+scmurl      https://github.com/MedMLX/slicer-medmlx.git
+scmrevision main
+
+# Homepage and contact metadata
+homepage    https://medmlx.org
+category    Segmentation
+status      Beta
+enabled     1
+contributors Joseph Sandoval (UTMB), Alfredo Sandoval Jr.
+
+# Description
+description Run MedMLX medical imaging segmentation and volumetry models on Apple Silicon from 3D Slicer via local MCP HTTP or CLI.
+iconurl     MedMLX/Resources/Icons/MedMLX.png
+screenshoturls

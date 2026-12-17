@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+from typing import Literal, overload
+
+from slicer import util as util
+
+class vtkMRMLNode:
+    def GetID(self) -> str: ...
+    def GetName(self) -> str: ...
+
+class vtkMRMLDisplayNode(vtkMRMLNode):
+    def SetAndObserveColorNodeID(self, color_node_id: str) -> None: ...
+
+class vtkMRMLScalarVolumeNode(vtkMRMLNode):
+    def SetSpacing(self, sx: float, sy: float, sz: float) -> None: ...
+    def SetOrigin(self, x: float, y: float, z: float) -> None: ...
+    def SetIJKToRASDirections(
+        self,
+        xx: float,
+        xy: float,
+        xz: float,
+        yx: float,
+        yy: float,
+        yz: float,
+        zx: float,
+        zy: float,
+        zz: float,
+    ) -> None: ...
+    def GetTransformNodeID(self) -> str | None: ...
+
+class vtkMRMLLabelMapVolumeNode(vtkMRMLNode):
+    def GetDisplayNode(self) -> vtkMRMLDisplayNode: ...
+
+class vtkMRMLColorTableNode(vtkMRMLNode):
+    def SetTypeToUser(self) -> None: ...
+    def SetNumberOfColors(self, count: int) -> None: ...
+    def SetColor(
+        self, index: int, name: str, r: float, g: float, b: float, a: float = 1.0
+    ) -> bool: ...
+
+class vtkSegment:
+    def GetName(self) -> str: ...
+
+class vtkSegmentation:
+    def GetNumberOfSegments(self) -> int: ...
+    def GetNthSegmentID(self, index: int) -> str: ...
+    def GetSegment(self, segment_id: str) -> vtkSegment: ...
+
+class vtkMRMLSegmentationNode(vtkMRMLNode):
+    def CreateDefaultDisplayNodes(self) -> None: ...
+    def SetReferenceImageGeometryParameterFromVolumeNode(
+        self, volume_node: vtkMRMLScalarVolumeNode
+    ) -> None: ...
+    def SetAndObserveTransformNodeID(self, node_id: str | None) -> None: ...
+    def GetSegmentation(self) -> vtkSegmentation: ...
+
+class _SegmentationsLogic:
+    def ImportLabelmapToSegmentationNode(
+        self, labelmap: vtkMRMLLabelMapVolumeNode, segmentation: vtkMRMLSegmentationNode
+    ) -> bool: ...
+
+class _SegmentationsModule:
+    def logic(self) -> _SegmentationsLogic: ...
+
+class _Modules:
+    segmentations: _SegmentationsModule
+
+class _App:
+    temporaryPath: str
+
+class _MrmlScene:
+    @overload
+    def AddNewNodeByClass(
+        self, class_name: Literal["vtkMRMLColorTableNode"], node_name: str = ""
+    ) -> vtkMRMLColorTableNode: ...
+    @overload
+    def AddNewNodeByClass(
+        self, class_name: Literal["vtkMRMLSegmentationNode"], node_name: str = ""
+    ) -> vtkMRMLSegmentationNode: ...
+    def GetNodeByID(self, node_id: str) -> vtkMRMLScalarVolumeNode | None: ...
+    def RemoveNode(self, node: vtkMRMLNode) -> None: ...
+    def Clear(self, remove_singletons: int) -> None: ...
+
+app: _App
+mrmlScene: _MrmlScene
+modules: _Modules
