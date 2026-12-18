@@ -1,8 +1,13 @@
 from __future__ import annotations
 
-from typing import Literal, overload
+from collections.abc import Callable
+from typing import Literal, Protocol, overload
 
+import qt
 from slicer import util as util
+
+class _Signal(Protocol):
+    def connect(self, slot: Callable[..., object]) -> None: ...
 
 class vtkMRMLNode:
     def GetID(self) -> str: ...
@@ -53,6 +58,7 @@ class vtkMRMLSegmentationNode(vtkMRMLNode):
     ) -> None: ...
     def SetAndObserveTransformNodeID(self, node_id: str | None) -> None: ...
     def GetSegmentation(self) -> vtkSegmentation: ...
+    def CreateClosedSurfaceRepresentation(self) -> bool: ...
 
 class _SegmentationsLogic:
     def ImportLabelmapToSegmentationNode(
@@ -65,8 +71,46 @@ class _SegmentationsModule:
 class _Modules:
     segmentations: _SegmentationsModule
 
+class qMRMLNodeComboBox(qt.QWidget):
+    nodeTypes: list[str]
+    addEnabled: bool
+    removeEnabled: bool
+    noneEnabled: bool
+    noneDisplay: str
+    currentNodeID: str
+    currentNodeChanged: _Signal
+    def __init__(self, parent: qt.QWidget | None = None) -> None: ...
+    def setMRMLScene(self, scene: object) -> None: ...
+    def currentNode(self) -> vtkMRMLNode | None: ...
+    def setCurrentNode(self, node: vtkMRMLNode | None) -> None: ...
+
+class vtkMRMLSliceCompositeNode:
+    def GetBackgroundVolumeID(self) -> str | None: ...
+
+class _SliceLogic:
+    def GetSliceCompositeNode(self) -> vtkMRMLSliceCompositeNode: ...
+
+class _SliceWidget:
+    def sliceLogic(self) -> _SliceLogic: ...
+
+class _ThreeDView:
+    def resetFocalPoint(self) -> None: ...
+
+class _ThreeDWidget:
+    def threeDView(self) -> _ThreeDView: ...
+
+class _LayoutManager:
+    threeDViewCount: int
+    def sliceWidget(self, name: str) -> _SliceWidget: ...
+    def threeDWidget(self, index: int) -> _ThreeDWidget: ...
+
 class _App:
     temporaryPath: str
+    aboutToQuit: _Signal
+    def palette(self) -> qt.QPalette: ...
+    def layoutManager(self) -> _LayoutManager: ...
+    def setOverrideCursor(self, cursor: qt.QCursor) -> None: ...
+    def restoreOverrideCursor(self) -> None: ...
 
 class _MrmlScene:
     @overload

@@ -17,6 +17,6 @@ enabled     1
 contributors Joseph Sandoval (UTMB), Alfredo Sandoval Jr.
 
 # Description
-description Run MedMLX medical imaging segmentation and volumetry models on Apple Silicon from 3D Slicer via local MCP HTTP or CLI.
+description Run MedMLX medical imaging segmentation and volumetry models on Apple Silicon from 3D Slicer. Installs MedMLX on first use.
 iconurl     MedMLX/Resources/Icons/MedMLX.png
 screenshoturls

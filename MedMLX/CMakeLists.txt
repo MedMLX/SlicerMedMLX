@@ -6,6 +6,8 @@ set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}.py
   MedMLXLib/__init__.py
   MedMLXLib/client.py
+  MedMLXLib/install.py
+  MedMLXLib/server.py
 )
 
 set(MODULE_PYTHON_RESOURCES

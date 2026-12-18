@@ -9,7 +9,7 @@ authors = [{ name = "Joseph Sandoval" }, { name = "Alfredo Sandoval Jr." }]
 dependencies = []
 
 [dependency-groups]
-dev = ["pyright==1.1.414", "pytest>=8.4,<10", "ruff>=0.13,<1"]
+dev = ["numpy>=2,<3", "pyright==1.1.414", "pytest>=8.4,<10", "ruff>=0.13,<1"]
 
 [tool.pytest.ini_options]
 pythonpath = ["MedMLX"]
@@ -33,6 +33,8 @@ ban-relative-imports = "all"
 
 [tool.pyright]
 include = ["MedMLX", "tests"]
+venvPath = "."
+venv = ".venv"
 extraPaths = ["MedMLX"]
 stubPath = "typings"
 pythonVersion = "3.9"

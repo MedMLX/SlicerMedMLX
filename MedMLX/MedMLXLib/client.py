@@ -1,4 +1,4 @@
-"""MedMLX client for 3D Slicer: MCP Streamable HTTP first, ``medmlx run`` as the fallback.
+"""MedMLX client for 3D Slicer over MCP Streamable HTTP (``medmlx serve --http``).
 
 Standard library only, so it runs in Slicer's bundled Python and under plain pytest.
 Nothing here touches Slicer, VTK or Qt; call it from a worker thread.
@@ -9,18 +9,14 @@ from __future__ import annotations
 import colorsys
 import json
 import os
-import shutil
-import signal
-import subprocess
-import tempfile
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -29,6 +25,11 @@ DEFAULT_ENDPOINT = "http://127.0.0.1:8766"
 _MCP_PROTOCOL_VERSION = "2025-11-25"
 # The server is stateless HTTP (no session, no initialize needed) and caps get_job waits.
 _POLL_SECONDS = 2.0
+# Tiers in the order the model list shows them; "benchmark" is hidden unless asked for.
+TIERS = ("primary", "specialist", "benchmark")
+
+Status = Callable[[str, "float | None"], None]
+"""Status line and run fraction in ``[0, 1]`` (``None`` when the server sends no total)."""
 
 
 class MedMLXError(RuntimeError):
@@ -57,15 +58,57 @@ class ModelInfo:
     """One installed model as listed by ``list_models``."""
 
     id: str
+    label: str
     task: str
     summary: str
+    tier: str
+
+
+@dataclass(frozen=True)
+class ImageSlot:
+    """One image argument: ``key`` may be dotted (``image_paths.t1``) for a mapping argument."""
+
+    key: str
+    title: str
+    modality: str
+
+
+@dataclass(frozen=True)
+class InputOption:
+    """One way to supply a model's images, with the arguments that select it."""
+
+    title: str
+    images: tuple[ImageSlot, ...]
+    arguments: dict[str, object] = field(default_factory=lambda: {})
+
+
+@dataclass(frozen=True)
+class TextParameter:
+    """A required argument that is not an image, such as a text prompt."""
+
+    name: str
+    title: str
+    description: str
+
+
+@dataclass(frozen=True)
+class ModelDetails:
+    """What the panel needs from ``describe_model``."""
+
+    id: str
+    label: str
+    summary: str
+    options: tuple[InputOption, ...]
+    parameters: tuple[TextParameter, ...]
+    peak_memory_gb: float | None
+    label_count: int
+    requires_weights: bool
 
 
 @dataclass(frozen=True)
 class JobResult:
     """A finished run: output paths by role and artifact metadata by role."""
 
-    transport: str
     outputs: dict[str, str]
     artifacts: dict[str, dict[str, object]]
     log_tail: str = ""
@@ -79,6 +122,12 @@ def _obj(value: object) -> dict[str, object]:
 
 def _list(value: object) -> list[object]:
     return cast("list[object]", value) if isinstance(value, list) else []
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
 
 
 def normalize_mcp_url(endpoint: str) -> str:
@@ -99,10 +148,24 @@ def parse_extra_arguments(text: str) -> dict[str, object]:
     """Parse an optional JSON object of extra runner arguments."""
     if not text.strip():
         return {}
-    loaded: object = json.loads(text)
+    try:
+        loaded: object = json.loads(text)
+    except ValueError as error:
+        raise ValueError(f"Options are not valid JSON: {error}") from error
     if not isinstance(loaded, dict):
-        raise ValueError("Extra arguments must be a JSON object")
+        raise ValueError('Options must be a JSON object, such as {"mode": "fast"}')
     return _obj(cast("object", loaded))
+
+
+def parse_text_value(text: str) -> object:
+    """A typed value for a text field: JSON when it parses (lists, numbers), else the text."""
+    stripped = text.strip()
+    if stripped[:1] in ("[", "{", '"') or stripped in ("true", "false"):
+        try:
+            return cast("object", json.loads(stripped))
+        except ValueError:
+            pass
+    return stripped
 
 
 def color_for_label(value: int) -> tuple[float, float, float]:
@@ -112,13 +175,106 @@ def color_for_label(value: int) -> tuple[float, float, float]:
     return (round(r, 4), round(g, 4), round(b, 4))
 
 
+def _slot_title(key: str, meta: dict[str, object], alone: bool) -> str:
+    sequence, modality = meta.get("sequence"), meta.get("modality")
+    if isinstance(sequence, str) and sequence:
+        return sequence.upper() if len(sequence) <= 5 else sequence.title()
+    if alone and isinstance(modality, str) and modality:
+        return modality
+    name = key.rsplit(".", 1)[-1].removesuffix("_path")
+    return name.upper() if len(name) <= 4 else name.replace("_", " ").capitalize()
+
+
+def parse_model_details(payload: Mapping[str, object]) -> ModelDetails:
+    """Build :class:`ModelDetails` from a ``describe_model`` payload.
+
+    Image arguments come from ``input_requirements``; each requirement is one way to
+    supply them (SynthSeg takes an MRI, or a CT with ``ct=True``). A model without
+    declared requirements gets one slot per required ``*_path`` argument.
+    """
+    parameters = [_obj(p) for p in _list(payload.get("parameters"))]
+    options: list[InputOption] = []
+    for requirement in _list(payload.get("input_requirements")):
+        item = _obj(requirement)
+        images = _obj(item.get("images"))
+        slots = tuple(
+            ImageSlot(
+                key,
+                _slot_title(key, _obj(meta), len(images) == 1),
+                str(_obj(meta).get("modality") or ""),
+            )
+            for key, meta in images.items()
+        )
+        if not slots:
+            continue
+        modalities = sorted({slot.modality for slot in slots if slot.modality})
+        options.append(
+            InputOption(" + ".join(modalities) or "Image", slots, _obj(item.get("arguments")))
+        )
+    if not options:
+        keys = [
+            str(p["name"])
+            for p in parameters
+            if p.get("required") is True
+            and str(p.get("name", "")).endswith("_path")
+            and p.get("name") != "output_dir"
+        ]
+        if keys:
+            slots = tuple(ImageSlot(k, _slot_title(k, {}, len(keys) == 1), "") for k in keys)
+            options.append(InputOption("Image", slots))
+    image_roots = {slot.key.split(".", 1)[0] for option in options for slot in option.images}
+    text_parameters = tuple(
+        TextParameter(
+            str(p["name"]),
+            str(p["name"]).replace("_", " ").capitalize(),
+            str(p.get("description") or ""),
+        )
+        for p in parameters
+        if p.get("required") is True
+        and p.get("name") not in image_roots
+        and p.get("name") != "output_dir"
+    )
+    labels = payload.get("labels")  # {"1": "spleen", ...} or a list of names
+    named = _obj(labels)
+    label_count = sum(1 for key in named if key != "0") if named else len(_list(labels))
+    return ModelDetails(
+        id=str(payload.get("id") or ""),
+        label=str(payload.get("label") or payload.get("id") or ""),
+        summary=str(payload.get("summary") or ""),
+        options=tuple(options),
+        parameters=text_parameters,
+        peak_memory_gb=_number(payload.get("effective_peak_memory_gb"))
+        or _number(payload.get("peak_memory_gb")),
+        label_count=label_count,
+        requires_weights=payload.get("requires_weights") is True,
+    )
+
+
 def build_run_arguments(
-    image_path: str,
+    option: InputOption,
+    images: Mapping[str, str],
     output_dir: str,
+    parameters: Mapping[str, object] | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    """Runner arguments: ``extra`` plus the exported image and the output folder."""
-    return {**(extra or {}), "image_path": image_path, "output_dir": output_dir}
+    """Runner arguments: options, the input option's selectors, prompts, images and output.
+
+    Dotted image keys become nested mappings: ``image_paths.t1`` sets
+    ``arguments["image_paths"]["t1"]``.
+    """
+    arguments: dict[str, object] = {**(extra or {}), **option.arguments, **(parameters or {})}
+    for slot in option.images:
+        if slot.key not in images:
+            raise MedMLXError(f"Select a volume for {slot.title}")
+        head, _, tail = slot.key.partition(".")
+        if tail:
+            nested = _obj(arguments.get(head))
+            nested[tail] = images[slot.key]
+            arguments[head] = nested
+        else:
+            arguments[head] = images[slot.key]
+    arguments["output_dir"] = output_dir
+    return arguments
 
 
 def select_mask(result: JobResult) -> tuple[str, str]:
@@ -150,7 +306,7 @@ def label_infos(result: JobResult, role: str) -> dict[int, LabelInfo]:
     return infos
 
 
-def parse_job(payload: dict[str, object], transport: str) -> JobResult:
+def parse_job(payload: dict[str, object]) -> JobResult:
     """Convert a terminal ``JobPayload`` into a ``JobResult`` or raise its failure."""
     state = payload.get("state")
     if state == "cancelled":
@@ -169,7 +325,26 @@ def parse_job(payload: dict[str, object], transport: str) -> JobResult:
         if isinstance(path, str) and path
     }
     artifacts = {role: _obj(meta) for role, meta in _obj(result.get("artifacts")).items()}
-    return JobResult(transport, outputs, artifacts, str(payload.get("log_tail") or ""))
+    return JobResult(outputs, artifacts, str(payload.get("log_tail") or ""))
+
+
+def http_token_path() -> Path:
+    """Where ``medmlx serve --http`` keeps its bearer token (under ``$XDG_CONFIG_HOME``)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "medmlx" / "mcp-http-token"
+
+
+def _authorization() -> dict[str, str]:
+    """The bearer header for servers that require one; medmlx 0.14 and older need none.
+
+    Read on every request: the server writes the token the first time it starts.
+    """
+    try:
+        token = http_token_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def _tool_payload(result: dict[str, object]) -> dict[str, object]:
@@ -180,7 +355,7 @@ def _tool_payload(result: dict[str, object]) -> dict[str, object]:
         if _obj(entry).get("type") == "text"
     ]
     if result.get("isError") is True:
-        raise MedMLXError("\n".join(texts) or "MedMLX tool call failed")
+        raise MedMLXError(_tool_error_text("\n".join(texts)) or "MedMLX tool call failed")
     structured = _obj(result.get("structuredContent"))
     if structured:
         return structured
@@ -192,21 +367,36 @@ def _tool_payload(result: dict[str, object]) -> dict[str, object]:
     return _obj(cast("object", decoded))
 
 
+def _tool_error_text(text: str) -> str:
+    """Drop the SDK's ``Error executing tool NAME:`` prefix so the user sees medmlx's words."""
+    head, sep, rest = text.partition(": ")
+    return rest if sep and head.startswith("Error executing tool") else text
+
+
 class McpHttpClient:
     """JSON-RPC over MCP Streamable HTTP against ``medmlx serve --http``."""
 
     def __init__(self, endpoint: str = DEFAULT_ENDPOINT) -> None:
         self.url = normalize_mcp_url(endpoint)
         self._next_id = 1
+        self._lock = threading.Lock()
         # No proxies: the server is on loopback and an environment proxy would break it.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def _post(
+    def _request(
         self,
-        payload: dict[str, object],
+        method: str,
+        params: dict[str, object],
         timeout: float,
-        on_progress: Callable[[str], None] | None,
+        on_progress: Status | None = None,
     ) -> dict[str, object]:
+        with self._lock:
+            request_id = self._next_id
+            self._next_id += 1
+        if on_progress is not None:
+            # The server only sends notifications/progress for requests that carry a token.
+            params = {**params, "_meta": {"progressToken": request_id}}
+        payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
         request = urllib.request.Request(
             self.url,
             data=json.dumps(payload).encode("utf-8"),
@@ -214,6 +404,7 @@ class McpHttpClient:
                 "Accept": "application/json, text/event-stream",
                 "Content-Type": "application/json",
                 "MCP-Protocol-Version": _MCP_PROTOCOL_VERSION,
+                **_authorization(),
             },
             method="POST",
         )
@@ -221,8 +412,9 @@ class McpHttpClient:
             with self._opener.open(request, timeout=timeout) as response:
                 kind = (response.headers.get("Content-Type") or "").split(";")[0].strip()
                 if kind == "text/event-stream":
-                    return self._read_sse(response, payload["id"], on_progress)
-                return _obj(json.loads(response.read().decode("utf-8")))
+                    message = self._read_sse(response, request_id, on_progress)
+                else:
+                    message = _obj(json.loads(response.read().decode("utf-8")))
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", errors="replace")
             raise MedMLXError(f"MedMLX server returned HTTP {error.code}: {body}") from error
@@ -230,12 +422,15 @@ class McpHttpClient:
             raise MedMLXConnectionError(
                 f"Cannot reach the MedMLX server at {self.url}: {error}"
             ) from error
+        if "error" in message:
+            raise MedMLXError(str(_obj(message["error"]).get("message") or f"{method} failed"))
+        return _obj(message.get("result"))
 
     @staticmethod
     def _read_sse(
         stream: object,
         request_id: object,
-        on_progress: Callable[[str], None] | None,
+        on_progress: Status | None,
     ) -> dict[str, object]:
         data: list[str] = []
         for raw in cast("Iterable[bytes]", stream):
@@ -248,10 +443,24 @@ class McpHttpClient:
                 if message.get("id") == request_id:
                     return message
                 if message.get("method") == "notifications/progress" and on_progress:
-                    text = _obj(message.get("params")).get("message")
+                    params = _obj(message.get("params"))
+                    text = params.get("message")
+                    done, total = _number(params.get("progress")), _number(params.get("total"))
+                    fraction = (
+                        min(max(done / total, 0.0), 1.0) if done is not None and total else None
+                    )
                     if isinstance(text, str) and text:
-                        on_progress(text)
+                        on_progress(text, fraction)
         raise MedMLXError("MedMLX closed the response stream before replying")
+
+    def ping(self, timeout: float = 2.0) -> bool:
+        """Whether a MedMLX server answers at this endpoint."""
+        try:
+            tools = self._request("tools/list", {}, timeout)
+        except MedMLXError:
+            return False
+        names = {_obj(tool).get("name") for tool in _list(tools.get("tools"))}
+        return {"run_model", "get_job", "describe_model"} <= names
 
     def call_tool(
         self,
@@ -259,38 +468,39 @@ class McpHttpClient:
         arguments: Mapping[str, object],
         *,
         timeout: float = 30.0,
-        on_progress: Callable[[str], None] | None = None,
+        on_progress: Status | None = None,
     ) -> dict[str, object]:
         """Call one MCP tool and return its decoded JSON payload."""
-        request_id = self._next_id
-        self._next_id += 1
-        response = self._post(
-            {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": dict(arguments)},
-            },
-            timeout,
-            on_progress,
-        )
-        if "error" in response:
-            raise MedMLXError(str(_obj(response["error"]).get("message") or f"{name} failed"))
-        return _tool_payload(_obj(response.get("result")))
+        params: dict[str, object] = {"name": name, "arguments": dict(arguments)}
+        return _tool_payload(self._request("tools/call", params, timeout, on_progress))
 
-    def list_models(self) -> list[ModelInfo]:
-        """All installed models, across server pages."""
+    def list_models(self, task: str = "segmentation") -> list[ModelInfo]:
+        """Installed models for ``task``, across server pages."""
         models: list[ModelInfo] = []
         while True:
-            page = self.call_tool("list_models", {"limit": 200, "offset": len(models)})
+            page = self.call_tool(
+                "list_models",
+                {"task": task, "limit": 200, "offset": len(models), "verbose": True},
+                timeout=60.0,
+            )
             rows = [_obj(row) for row in _list(page.get("models"))]
             models += [
-                ModelInfo(str(r["id"]), str(r.get("task") or ""), str(r.get("summary") or ""))
+                ModelInfo(
+                    str(r["id"]),
+                    str(r.get("label") or r["id"]),
+                    str(r.get("task") or ""),
+                    str(r.get("summary") or ""),
+                    str(r.get("tier") or "specialist"),
+                )
                 for r in rows
                 if r.get("id")
             ]
             if not rows or not page.get("has_more"):
                 return models
+
+    def describe(self, model_id: str) -> ModelDetails:
+        """The model's inputs, prompts, memory and label count."""
+        return parse_model_details(self.call_tool("describe_model", {"model_id": model_id}))
 
     def start(self, model_id: str, arguments: Mapping[str, object]) -> dict[str, object]:
         """Start a job and return its initial ``JobPayload``."""
@@ -300,11 +510,10 @@ class McpHttpClient:
         self,
         job: dict[str, object],
         cancel: threading.Event,
-        on_status: Callable[[str], None],
+        on_status: Status,
     ) -> JobResult:
         """Poll a started job to the end; cancel the job if ``cancel`` is set."""
         job_id = str(job["job_id"])
-        on_status(f"Running {job.get('model_id')} (job {job_id})")
         while job.get("state") == "running":
             if cancel.is_set():
                 self.call_tool("cancel_job", {"job_id": job_id})
@@ -315,96 +524,7 @@ class McpHttpClient:
                 timeout=_POLL_SECONDS + 15.0,
                 on_progress=on_status,
             )
-        return parse_job(job, "http")
-
-
-def find_cli(explicit: str = "") -> str:
-    """Path of the ``medmlx`` executable: the given path, ``$MEDMLX_CLI``, then ``PATH``."""
-    for candidate in (explicit.strip(), os.environ.get("MEDMLX_CLI", "").strip()):
-        if candidate:
-            if not os.access(candidate, os.X_OK):
-                raise MedMLXError(f"MedMLX CLI is not executable: {candidate}")
-            return candidate
-    found = shutil.which("medmlx")
-    if found is None:
-        raise MedMLXError(
-            "Cannot find the 'medmlx' command. Start the server with "
-            "'medmlx serve --http --port 8766' or set the CLI path under Server."
-        )
-    return found
-
-
-def run_cli(
-    executable: str,
-    model_id: str,
-    arguments: Mapping[str, object],
-    cancel: threading.Event,
-    on_status: Callable[[str], None],
-) -> JobResult:
-    """Run ``medmlx run MODEL --arguments FILE --format json`` and parse the job it prints."""
-    with tempfile.TemporaryDirectory(prefix="medmlx-cli-") as scratch:
-        args_file = Path(scratch) / "arguments.json"
-        args_file.write_text(json.dumps(dict(arguments)), encoding="utf-8")
-        proc = subprocess.Popen(
-            [
-                executable,
-                "run",
-                model_id,
-                "--arguments",
-                str(args_file),
-                "--format",
-                "json",
-                "--progress",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        stdout: list[str] = []
-        stderr: list[str] = []
-
-        def drain_stdout() -> None:
-            stdout.append(cast("IO[str]", proc.stdout).read())
-
-        def drain_stderr() -> None:
-            for line in cast("IO[str]", proc.stderr):
-                stderr.append(line)
-                on_status(_progress_text(line))
-
-        threads = [threading.Thread(target=f, daemon=True) for f in (drain_stdout, drain_stderr)]
-        for thread in threads:
-            thread.start()
-        while True:
-            try:
-                proc.wait(timeout=0.2)
-                break
-            except subprocess.TimeoutExpired:
-                if cancel.is_set():
-                    # SIGINT lets medmlx cancel its worker process; terminate if it hangs.
-                    proc.send_signal(signal.SIGINT)
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
-                    raise MedMLXCancelledError("The MedMLX run was cancelled") from None
-        for thread in threads:
-            thread.join()
-    if proc.returncode != 0:
-        raise MedMLXError("".join(stderr).strip() or f"medmlx exited with code {proc.returncode}")
-    return parse_job(_obj(json.loads("".join(stdout))), "cli")
-
-
-def _progress_text(line: str) -> str:
-    """Status text for one ``--progress`` stderr line (a JSON event or plain text)."""
-    text = line.strip()
-    try:
-        event = _obj(json.loads(text))
-    except ValueError:
-        return text
-    return str(event.get("message") or event.get("stage") or text)
+        return parse_job(job)
 
 
 def run_model(
@@ -412,18 +532,11 @@ def run_model(
     model_id: str,
     arguments: Mapping[str, object],
     cancel: threading.Event,
-    on_status: Callable[[str], None],
-    *,
-    cli_fallback: bool,
-    cli_executable: str = "",
+    on_status: Status,
 ) -> JobResult:
-    """Run over HTTP; if the server is not running and allowed, run the CLI instead."""
+    """Start ``model_id`` on the server and wait for its result."""
     client = McpHttpClient(endpoint)
-    try:
-        job = client.start(model_id, arguments)
-    except MedMLXConnectionError:
-        if not cli_fallback:
-            raise
-        on_status("Server not reachable; running the medmlx CLI")
-        return run_cli(find_cli(cli_executable), model_id, arguments, cancel, on_status)
+    on_status("Starting", None)
+    job = client.start(model_id, arguments)
+    on_status("Running", None)
     return client.wait(job, cancel, on_status)
