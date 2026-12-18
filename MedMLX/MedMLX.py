@@ -59,6 +59,15 @@ if TYPE_CHECKING:
     from slicer.ScriptedLoadableModule import ModuleParent
 
 DEFAULT_MODEL = "totalsegmentator"
+# Arguments the module passes unless Options sets them, with the note the panel shows.
+# TotalSegmentator's standard mode runs five 1.5 mm models (about 10 s on an M5 Max);
+# fast mode runs one 3 mm model with the same structures in about 2 s.
+MODEL_DEFAULTS: dict[str, tuple[dict[str, object], str]] = {
+    "totalsegmentator": (
+        {"mode": "fast"},
+        'Runs in fast mode (3 mm). For full 1.5 mm detail, enter {"mode": "standard"} in Options.',
+    ),
+}
 # medmlx 0.14.0 [segment,mcp] with Python 3.13 and uv: 0.9 GB downloaded, 1.7 GB on disk.
 INSTALL_DOWNLOAD_GB = 1
 INSTALL_FREE_GB = 10  # install plus room for the first model weights
@@ -411,7 +420,7 @@ class MedMLXWidget(ScriptedLoadableModuleWidget):
         self.outputSelector.setMRMLScene(slicer.mrmlScene)
         outputForm.addRow(self._formLabel("Output"), self.outputSelector)
         self.optionsEdit = qt.QLineEdit()
-        self.optionsEdit.setPlaceholderText('Optional JSON, e.g. {"mode": "fast"}')
+        self.optionsEdit.setPlaceholderText("Optional model arguments as JSON")
         self.optionsEdit.setClearButtonEnabled(True)
         self.optionsEdit.toolTip = "Extra model arguments; the model's documentation lists them"
         outputForm.addRow(self._formLabel("Options"), self.optionsEdit)
@@ -833,8 +842,11 @@ class MedMLXWidget(ScriptedLoadableModuleWidget):
                     f" this Mac has {ram:.0f} GB.</span>"
                 )
         summary = details.summary.rstrip(".") + "." if details.summary else ""
+        note = ""
+        if details.id in MODEL_DEFAULTS:
+            note = f'<br><span style="color:{muted}">{MODEL_DEFAULTS[details.id][1]}</span>'
         self.modelInfo.setText(
-            f'{summary}<br><span style="color:{muted}">{" · ".join(facts)}</span>{warning}'
+            f'{summary}<br><span style="color:{muted}">{" · ".join(facts)}</span>{note}{warning}'
         )
         self.optionCombo.blockSignals(True)
         self.optionCombo.clear()
@@ -934,7 +946,10 @@ class MedMLXWidget(ScriptedLoadableModuleWidget):
                 return
             parameters[name] = parse_text_value(edit.text)
         try:
-            extra = parse_extra_arguments(self.optionsEdit.text)
+            extra = {
+                **MODEL_DEFAULTS.get(details.id, ({}, ""))[0],
+                **parse_extra_arguments(self.optionsEdit.text),
+            }
         except ValueError as error:
             self._showError(str(error), "")
             return
