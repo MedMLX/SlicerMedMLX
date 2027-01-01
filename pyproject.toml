@@ -1,12 +1,17 @@
 [project]
 name = "slicer-medmlx"
 version = "0.1.0"
-description = "3D Slicer extension for running MedMLX segmentation and volumetry models on Apple Silicon"
+description = "3D Slicer extension for running MedMLX segmentation models on Apple Silicon"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.9"
 authors = [{ name = "Joseph Sandoval" }, { name = "Alfredo Sandoval Jr." }]
 dependencies = []
+
+[project.urls]
+Homepage = "https://medmlx.org"
+Repository = "https://github.com/MedMLX/SlicerMedMLX"
+Issues = "https://github.com/MedMLX/SlicerMedMLX/issues"
 
 [dependency-groups]
 dev = ["numpy>=2,<3", "pyright==1.1.414", "pytest>=8.4,<10", "ruff>=0.13,<1"]

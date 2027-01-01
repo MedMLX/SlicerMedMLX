@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from MedMLXLib.client import McpHttpClient
-from MedMLXLib.install import Home, clean_environment
+from MedMLXLib.client import McpHttpClient, MedMLXCancelledError, MedMLXError
+from MedMLXLib.install import (
+    INSTALL_MARKER,
+    Home,
+    Installer,
+    clean_environment,
+    latest_version,
+    version_key,
+)
 from MedMLXLib.server import LocalServer, free_port
 
 # Variables 3D Slicer 5.13 sets in its own process, observed with os.environ.
@@ -34,7 +45,7 @@ def test_child_environment_drops_slicer_python_and_keeps_user_settings(tmp_path:
     home = Home(tmp_path)
     source = {
         **_SLICER_ENV,
-        "HOME": "/Users/u",
+        "HOME": str(tmp_path / "home"),
         "HF_TOKEN": "hf_x",
         "https_proxy": "http://proxy:3128",
         "NO_PROXY": "localhost",
@@ -49,6 +60,191 @@ def test_child_environment_drops_slicer_python_and_keeps_user_settings(tmp_path:
     assert env["NO_PROXY"] == "localhost"
     assert env["UV_TOOL_DIR"] == str(tmp_path / "tools")
     assert env["UV_PYTHON_PREFERENCE"] == "only-managed"
+
+
+def _installer(root: Path) -> Installer:
+    return Installer(Home(root), threading.Event())
+
+
+def test_uninstall_removes_only_what_setup_created(tmp_path: Path) -> None:
+    root = tmp_path / "install"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").touch()
+    for name in ("uv", "python", "tools", "bin"):
+        (root / name).mkdir(parents=True)
+        (root / name / "file").touch()
+    (root / INSTALL_MARKER).write_text("medmlx-slicer\n", encoding="utf-8")
+    (root / "cache").symlink_to(outside)
+    (root / "scan.nii.gz").touch()
+
+    _installer(root).uninstall()
+    assert [path.name for path in root.iterdir()] == ["scan.nii.gz"]
+    assert (outside / "keep.txt").exists()
+
+    (root / "scan.nii.gz").unlink()
+    (root / "logs").mkdir()
+    _installer(root).uninstall()
+    assert not root.exists()
+    _installer(root).uninstall()  # nothing left to remove
+
+
+def test_uninstall_and_install_refuse_unmarked_shared_folder_or_symlink_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = tmp_path / "shared"
+    (shared / "bin").mkdir(parents=True)
+    (shared / "bin" / "keep").touch()
+    (shared / "Documents").mkdir()
+    with pytest.raises(MedMLXError, match="not created by MedMLX setup"):
+        _installer(shared).uninstall()
+    assert (shared / "bin" / "keep").exists()
+
+    monkeypatch.setattr("MedMLXLib.install.platform_problem", _supported)
+    with pytest.raises(MedMLXError, match="contains other files"):
+        _installer(shared).install(lambda _s: None, lambda _t, _f: None)
+
+    target = tmp_path / "target"
+    (target / "sub" / "bin").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    with pytest.raises(MedMLXError, match="symlinked"):
+        _installer(link / "sub").uninstall()
+    assert (target / "sub" / "bin").is_dir()
+
+
+def test_upgrade_refuses_tampered_uv_and_honors_cancel(tmp_path: Path) -> None:
+    root = tmp_path / "install"
+    (root / "uv").mkdir(parents=True)
+    (root / INSTALL_MARKER).write_text("medmlx-slicer\n", encoding="utf-8")
+    uv_bin = root / "uv" / "uv"
+    uv_bin.write_text("#!/bin/sh\necho tampered\n", encoding="utf-8")
+    uv_bin.chmod(0o755)
+    with pytest.raises(MedMLXError, match="security check"):
+        _installer(root).upgrade(lambda _t, _f: None)
+
+    cancelled = threading.Event()
+    cancelled.set()
+    with pytest.raises(MedMLXCancelledError):
+        Installer(Home(root), cancelled).upgrade(lambda _t, _f: None)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="cancels the macOS Metal check subprocess")
+def test_check_metal_cancels_promptly(tmp_path: Path) -> None:
+    root = tmp_path / "install"
+    (root / "bin").mkdir(parents=True)
+    medmlx = root / "bin" / "medmlx"
+    medmlx.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    medmlx.chmod(0o755)
+    cancel = threading.Event()
+    installer = Installer(Home(root), cancel)
+    threading.Timer(0.3, cancel.set).start()
+    started = time.monotonic()
+    with pytest.raises(MedMLXCancelledError):
+        installer.check_metal()
+    assert time.monotonic() - started < 5
+
+
+def test_uninstall_refuses_a_symlinked_folder(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    (target / "bin").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    with pytest.raises(MedMLXError, match="symlinked"):
+        _installer(link).uninstall()
+    assert (target / "bin").is_dir()
+
+
+@contextmanager
+def _file_server(body: bytes, *, stall: bool = False) -> Generator[str]:
+    """Serve ``body`` at every path; with ``stall``, promise more bytes than are sent."""
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body) + stall))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+            if stall:
+                release.wait(30)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_port}/file"
+    finally:
+        release.set()
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+
+
+def _supported() -> None:
+    """Stands in for ``platform_problem`` so the download also runs on other machines."""
+
+
+def test_setup_rejects_a_changed_installer_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("MedMLXLib.install.platform_problem", _supported)
+    installer = _installer(tmp_path)
+    with _file_server(b"not the pinned archive") as url:
+        monkeypatch.setattr("MedMLXLib.install.UV_URL", url)
+        with pytest.raises(MedMLXError, match="security check"):
+            installer.install(lambda _step: None, lambda _text, _fraction: None)
+    assert not installer.home.uv.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="cancels the macOS curl download")
+def test_cancel_stops_a_stalled_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("MedMLXLib.install.platform_problem", _supported)
+    installer = _installer(tmp_path)
+
+    def cancel_once_started(_text: str, fraction: float | None) -> None:
+        if fraction:
+            installer.cancel.set()
+
+    with _file_server(b"x" * 100_000, stall=True) as url:
+        monkeypatch.setattr("MedMLXLib.install.UV_URL", url)
+        started = time.monotonic()
+        with pytest.raises(MedMLXCancelledError):
+            installer.install(lambda _step: None, cancel_once_started)
+        assert time.monotonic() - started < 10
+
+
+def test_update_check_offers_only_compatible_releases(monkeypatch: pytest.MonkeyPatch) -> None:
+    good, yanked = {"yanked": False}, {"yanked": True}
+    releases: dict[str, list[dict[str, bool]]] = {
+        "0.17.9": [good],
+        "0.18.post2": [good],
+        "0.18.1": [good],
+        "0.18.2": [good],
+        "0.18.10": [yanked, good],
+        "0.18.11": [yanked],
+        "0.18.12": [],
+        "0.18.13rc1": [good],
+        "0.19": [good],
+        "0.19.0": [good],
+    }
+    assert version_key("0.18.1") > version_key("0.18.post2") > version_key("0.18.0")
+    with _file_server(json.dumps({"releases": releases}).encode()) as url:
+        monkeypatch.setattr("MedMLXLib.install.PYPI_URL", url)
+        assert latest_version() == "0.18.10"
+    with _file_server(
+        json.dumps({"releases": {"0.18.post2": [good], "0.18.1": [good]}}).encode()
+    ) as url:
+        monkeypatch.setattr("MedMLXLib.install.PYPI_URL", url)
+        assert latest_version() == "0.18.1"
+    with _file_server(json.dumps({"releases": {"0.19.0": [good]}}).encode()) as url:
+        monkeypatch.setattr("MedMLXLib.install.PYPI_URL", url)
+        with pytest.raises(MedMLXError, match="no MedMLX release"):
+            latest_version()
 
 
 _FAKE_SERVER = """\
@@ -88,8 +284,12 @@ def _fake_medmlx(directory: Path) -> Path:
 def test_server_starts_stops_and_is_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PYTHONHOME", _SLICER_ENV["PYTHONHOME"])
     server = LocalServer(Home(tmp_path), port=free_port())
+    server.log_path.parent.mkdir()
+    server.log_path.write_text("earlier session")
     server.connect_or_start(_fake_medmlx(tmp_path), threading.Event(), timeout=30)
     assert server.owned and server.alive()
+    log = server.log_path.read_text()
+    assert "serve --http" in log and "earlier session" not in log
 
     other = LocalServer(Home(tmp_path), port=server.port)
     other.connect_or_start(None, threading.Event())
@@ -99,6 +299,26 @@ def test_server_starts_stops_and_is_reused(tmp_path: Path, monkeypatch: pytest.M
 
     server.stop()
     assert not McpHttpClient(server.endpoint).ping(timeout=1.0)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="starts the server as arm64 with arch")
+@pytest.mark.parametrize(
+    ("output", "hinted"),
+    [
+        ("ImportError: MCP is optional; install it with `uv pip install medmlx[mcp]`", True),
+        ("ModuleNotFoundError: No module named 'mcp'", True),
+        ("PermissionError: medmlx/mcp-http-token fails its mode check", False),
+    ],
+)
+def test_early_exit_explains_a_missing_mcp_extra(tmp_path: Path, output: str, hinted: bool) -> None:
+    exe = tmp_path / "medmlx"
+    exe.write_text(f"#!/bin/sh\ncat <<'END'\n{output}\nEND\nexit 1\n")
+    exe.chmod(0o755)
+    server = LocalServer(Home(tmp_path), port=free_port())
+    with pytest.raises(MedMLXError) as raised:
+        server.connect_or_start(exe, threading.Event(), timeout=30)
+    assert output in str(raised.value)
+    assert ('uv tool install --python 3.13 "medmlx[segment,mcp]"' in str(raised.value)) is hinted
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="starts the server as arm64 with arch")
