@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -9,7 +10,9 @@ import sys
 import textwrap
 import threading
 import time
+import venv
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,10 +25,12 @@ from MedMLXLib.install import (
     Home,
     Installer,
     clean_environment,
+    executable_version,
+    is_compatible_version,
     latest_version,
     version_key,
 )
-from MedMLXLib.server import LocalServer, free_port
+from MedMLXLib.server import LocalServer, free_port, shared_server, staging_parent
 
 # Variables 3D Slicer 5.13 sets in its own process, observed with os.environ.
 _SLICER_ENV = {
@@ -83,19 +88,22 @@ def test_uninstall_removes_only_what_setup_created(tmp_path: Path) -> None:
     assert (outside / "keep.txt").exists()
 
     (root / "scan.nii.gz").unlink()
-    (root / "logs").mkdir()
+    (root / "tools" / "medmlx").mkdir(parents=True)
     _installer(root).uninstall()
     assert not root.exists()
     _installer(root).uninstall()  # nothing left to remove
 
 
-def test_uninstall_and_install_refuse_unmarked_shared_folder_or_symlink_ancestor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("other_files", [False, True])
+def test_uninstall_and_install_refuse_unmarked_shared_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_files: bool
 ) -> None:
     shared = tmp_path / "shared"
     (shared / "bin").mkdir(parents=True)
     (shared / "bin" / "keep").touch()
-    (shared / "Documents").mkdir()
+    if other_files:
+        (shared / "Documents").mkdir()
+        (shared / "bin" / "medmlx").touch()
     with pytest.raises(MedMLXError, match="not created by MedMLX setup"):
         _installer(shared).uninstall()
     assert (shared / "bin" / "keep").exists()
@@ -104,6 +112,8 @@ def test_uninstall_and_install_refuse_unmarked_shared_folder_or_symlink_ancestor
     with pytest.raises(MedMLXError, match="contains other files"):
         _installer(shared).install(lambda _s: None, lambda _t, _f: None)
 
+
+def test_uninstall_refuses_symlink_ancestor(tmp_path: Path) -> None:
     target = tmp_path / "target"
     (target / "sub" / "bin").mkdir(parents=True)
     link = tmp_path / "link"
@@ -134,7 +144,8 @@ def test_check_metal_cancels_promptly(tmp_path: Path) -> None:
     root = tmp_path / "install"
     (root / "bin").mkdir(parents=True)
     medmlx = root / "bin" / "medmlx"
-    medmlx.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    # The shell dies on SIGTERM, but its child keeps the stdout pipe open until SIGKILL.
+    medmlx.write_text("#!/bin/sh\n(trap '' TERM; exec sleep 10) & wait\n", encoding="utf-8")
     medmlx.chmod(0o755)
     cancel = threading.Event()
     installer = Installer(Home(root), cancel)
@@ -143,6 +154,44 @@ def test_check_metal_cancels_promptly(tmp_path: Path) -> None:
     with pytest.raises(MedMLXCancelledError):
         installer.check_metal()
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["ignore-sigterm", "callback-error"])
+def test_upgrade_reaps_child_on_cancel_or_progress_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    installer = _installer(tmp_path)
+    uv = installer.home.uv
+    uv.parent.mkdir()
+    trap = "trap '' TERM" if cancel else ""
+    uv.write_text(
+        f"#!/bin/sh\n{trap}\necho $$ > child.pid\necho 'Resolved 1 package'\nexec sleep 10\n"
+    )
+    uv.chmod(0o755)
+    monkeypatch.setattr(
+        "MedMLXLib.install.UV_BINARY_SHA256", hashlib.sha256(uv.read_bytes()).hexdigest()
+    )
+
+    def interrupt(text: str, fraction: float | None) -> None:
+        if text.startswith("Resolved"):
+            if cancel:
+                installer.cancel.set()
+                return
+            raise RuntimeError("callback error")
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(
+            MedMLXCancelledError if cancel else RuntimeError,
+            match="cancelled" if cancel else "callback error",
+        ):
+            installer.upgrade(interrupt)
+        assert time.monotonic() - started < 5
+        pid = int((tmp_path / "child.pid").read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    finally:
+        installer.cancel.set()
 
 
 def test_uninstall_refuses_a_symlinked_folder(tmp_path: Path) -> None:
@@ -280,6 +329,33 @@ def _fake_medmlx(directory: Path) -> Path:
     return exe
 
 
+@pytest.mark.parametrize("during_launch,ready", [(False, False), (True, True), (True, False)])
+def test_stop_during_startup_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_launch: bool, ready: bool
+) -> None:
+    server = LocalServer(Home(tmp_path), port=free_port())
+    probing, resume = threading.Event(), threading.Event()
+
+    def ping(self: McpHttpClient, timeout: float = 2.0) -> bool:
+        if server.owned != during_launch:
+            return False
+        probing.set()
+        assert resume.wait(10)
+        return ready
+
+    monkeypatch.setattr(McpHttpClient, "ping", ping)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(server.connect_or_start, _fake_medmlx(tmp_path), threading.Event(), 5)
+        try:
+            assert probing.wait(5)
+            server.stop()
+        finally:
+            resume.set()
+        with pytest.raises(MedMLXCancelledError):
+            future.result(timeout=5)
+    assert server.log_path.exists() == during_launch
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="starts the server as arm64 with arch")
 def test_server_starts_stops_and_is_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PYTHONHOME", _SLICER_ENV["PYTHONHOME"])
@@ -318,7 +394,9 @@ def test_early_exit_explains_a_missing_mcp_extra(tmp_path: Path, output: str, hi
     with pytest.raises(MedMLXError) as raised:
         server.connect_or_start(exe, threading.Event(), timeout=30)
     assert output in str(raised.value)
-    assert ('uv tool install --python 3.13 "medmlx[segment,mcp]"' in str(raised.value)) is hinted
+    assert (
+        'uv tool install --python 3.13 "medmlx[segment,vision,mcp]"' in str(raised.value)
+    ) is hinted
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="starts the server as arm64 with arch")
@@ -344,3 +422,80 @@ def test_server_stops_when_slicer_exits(tmp_path: Path) -> None:
     while client.ping(timeout=0.5) and time.monotonic() < deadline:
         time.sleep(0.25)
     assert not client.ping(timeout=0.5)
+
+
+def test_executable_version_uses_clean_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONHOME", "/slicer")
+    command = tmp_path / "medmlx"
+    assert executable_version(command) is None
+    command.write_text(
+        '#!/bin/sh\n[ "$1" = "--version" ] && [ -z "$PYTHONHOME" ] && echo medmlx 0.18.4.post2\n'
+    )
+    command.chmod(0o755)
+    assert executable_version(command, Home(tmp_path / "private")) == "0.18.4.post2"
+    command.write_text("#!/bin/sh\necho wrong program 0.18.1\n")
+    assert executable_version(command) is None
+    assert is_compatible_version("0.18.0")
+    assert is_compatible_version("0.18.4.post2")
+    assert not is_compatible_version("0.19.0")
+    assert not is_compatible_version("not a version")
+
+
+def test_executable_version_reads_venv_metadata_through_uv_link(tmp_path: Path) -> None:
+    env = tmp_path / ".venv"
+    venv.EnvBuilder(symlinks=True).create(env)
+    lib = env / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    dist = lib / "medmlx-0.18.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Name: medmlx\nVersion: 0.18.0\n")
+    command = env / "bin" / "medmlx"
+    command.write_text("#!/bin/sh\nexit 2\n")
+    command.chmod(0o755)
+    link = tmp_path / "medmlx"
+    link.symlink_to(command)
+    assert executable_version(link) == "0.18.0"
+
+
+def test_executable_version_private_probe_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = Home(tmp_path)
+    for file in (home.tool_python, home.medmlx):
+        file.parent.mkdir(parents=True)
+        file.touch()
+
+    def timeout(*args: object, **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired("python", 30)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    assert executable_version(home.medmlx, home) is None
+
+
+def test_shared_server_and_restricted_staging(tmp_path: Path) -> None:
+    root = tmp_path / "server"
+    root.mkdir()
+    default = tmp_path / "outside"
+    default.mkdir()
+    server = shared_server(Home(root))
+    assert shared_server(Home(root)) is server
+    assert shared_server(Home(default)) is not server
+    assert staging_parent(default, root, False) == default
+    assert staging_parent(default, None, True) == default
+    assert staging_parent(root / "temp", root, True) == root / "temp"
+    link = root / "link"
+    link.symlink_to(default)
+    staging = staging_parent(link, root, True)
+    assert staging == root / ".medmlx-slicer-tmp" and staging.is_dir()
+    staging.rmdir()
+    staging.symlink_to(default)
+    with pytest.raises(MedMLXError, match="symbolic link"):
+        staging_parent(default, root, True)
+    default.rmdir()
+    with pytest.raises(MedMLXError, match="symbolic link"):
+        staging_parent(default, root, True)
+    staging.unlink()
+    staging.touch()
+    with pytest.raises(MedMLXError, match="not a directory"):
+        staging_parent(default, root, True)

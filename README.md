@@ -1,6 +1,14 @@
 # MedMLX for 3D Slicer
 
-Run MedMLX segmentation models inside 3D Slicer on Apple Silicon (macOS 14+, 3D Slicer 5.10+). Open the **MedMLX** module under **Modules > Segmentation > MedMLX**, choose a model and volume, and click **Run** to import the predicted mask as a segmentation aligned with the volume and its parent transform.
+Run [MedMLX](https://medmlx.org) models in 3D Slicer on an Apple Silicon Mac. Scans are processed on your Mac, and results open in Slicer aligned with the input.
+
+| Task | What you get |
+| --- | --- |
+| **Segmentation** of CT, MRI, PET/CT and 2D images | Named segments in anatomical colors, with standard terminology |
+| **Interactive segmentation** with nnInteractive, MedSAM2, VISTA3D and SAM 3 | An object outlined from points, a box or scribbles |
+| **Registration** with uniGradICON and multiGradICON | A warped volume, a transform and, if you choose one, a warped mask |
+| **Lung nodule detection** | A scored point and a box for each candidate |
+| **Volumetry and scan comparison** | Masks, tables and a text report |
 
 ![MedMLX module in 3D Slicer](https://raw.githubusercontent.com/MedMLX/SlicerMedMLX/main/Screenshots/Screenshot01.png)
 
@@ -24,37 +32,55 @@ Once listed in the 3D Slicer Extensions Index:
 
 ### What setup installs
 
-First-time setup installs a private Python 3.13 environment and `medmlx[segment,mcp]` in `~/Library/Application Support/MedMLX/Slicer`. Slicer's Python, your shell, and any other MedMLX installs stay untouched. Most models download their weights on first run; weights are cached in `~/.cache/huggingface` and `~/.cache/medmlx`, and server configuration and token live in `~/.config/medmlx`.
+**Install MedMLX** creates a private Python 3.13 environment with `medmlx[segment,vision,mcp]` in `~/Library/Application Support/MedMLX/Slicer`. Slicer's Python, your shell and other MedMLX installs stay untouched. Models download their weights on first use to `~/.cache/huggingface` and `~/.cache/medmlx`. Server configuration and its token are in `~/.config/medmlx`.
 
-If MedMLX is already installed with `uv tool install --python 3.13 "medmlx[segment,mcp]"`, the module uses it. A server already running with `medmlx serve --http` is reused.
+To use your own install, run `uv tool install --python 3.13 "medmlx[segment,vision,mcp]"`. The module also connects to a server already running with `medmlx serve --http`. It supports MedMLX 0.18 and warns about other versions.
 
-## Quick start
+## Tutorial
 
-1. Open **Modules > Sample Data** and load **CTACardio** (or load **MRHead** to try an MRI model such as SynthSeg).
-2. Open **Modules > Segmentation > MedMLX**. The module selects the volume shown in the red slice view.
-3. Choose **TotalSegmentator**. It runs in fast 3 mm mode by default; enter `{"mode": "standard"}` in **Options** for 1.5 mm resolution.
-4. Click **Run**.
-5. Click **Show 3D** to build and view the 3D surfaces.
+These steps use Slicer's sample scans. The [full tutorial](https://github.com/MedMLX/SlicerMedMLX/blob/main/docs/tutorial.md) also covers MedSAM2, registration, nodule detection, measurement and scan comparison.
+
+### Segment a CT
+
+1. Choose **File > Download Sample Data** and click **CTACardio**.
+2. Open **Modules > Segmentation > MedMLX**. The input defaults to the volume in the red slice view.
+3. Select **TotalSegmentator**. Leave **Mode** at `fast`, or choose `standard` for finer boundaries.
+4. Click **Run**. The first run downloads the weights.
+5. Scroll through the slices to check the boundaries, then click **Show 3D**.
+
+### Outline an organ with clicks
+
+1. With **CTACardio** loaded, select **nnInteractive** and click **Start live session**.
+2. Click **+ Point**, then click inside an organ in a slice view. The segment appears after each click.
+3. Add **+ Point** where the mask misses tissue and **− Point** where it spills over.
+4. Click **Reset prompts** to outline another organ, or **End live session** to unload the model.
+
+### Refine it in the Segment Editor
+
+1. Open **Modules > Segment Editor**. Choose the segmentation and CTACardio as the source volume, then select a segment.
+2. Select the **MedMLX** effect and choose **nnInteractive**.
+3. Use **− Scribble** to drag over an area to leave out, or **+ Scribble** to add one.
+4. Click **Predict**. The selected segment changes in place, and **Undo** restores it.
+
+By default, Slicer removes overlapping voxels from other segments. To keep them, set **Modify other segments** to **Allow overlap** under **Masking**.
+
+### Parcellate a brain MRI
+
+1. Load **MRHead** from Sample Data.
+2. In **MedMLX**, select **SynthSeg** and click **Run**.
+3. Open the **Data** module to find the segmentation and the tables of region volumes and quality scores.
 
 ## Use
 
-1. Load a volume. Single-input models default to the volume in the red slice view.
-2. Choose a **Model**. Unchecked, the list shows current human segmentation models; check **All** to include superseded and non-human models.
-3. Choose the modality, sequence, or phase under **Input** when prompted. For multi-image models, select a distinct volume for each acquisition. A 4-sequence BraTS model (`nnunet-brats2021`), for example, takes T1, T1ce, T2, and FLAIR. All input volumes must share the same parent transform; harden transforms first if needed.
-4. Enter extra model arguments as JSON in **Options** when needed.
-5. Click **Run**. Slicer stays responsive while the model runs; **Cancel** stops it.
-6. Slicer imports the mask with the model's label names. To append segments to an existing segmentation, select it under **Output** before clicking **Run**. Click **Show 3D** to generate surface meshes.
+- **Find a model** by name, task or modality. Check **All** to include superseded and animal models. **Download weights** fetches them before the first run.
+- **Output** adds segments to an existing segmentation. Check **Replace existing segments** to replace those with the same names.
+- **Crop to ROI** limits a run to a Markups ROI, which also lowers memory use. Leave a margin around the anatomy.
+- **Several inputs**: choose a different volume for each one. Channels of one scan need the same parent transform, so harden transforms first if they differ.
+- **Advanced options** holds precision, mirroring and a JSON field for any other argument in the [model's documentation](https://github.com/MedMLX/medmlx/blob/main/docs/models.md).
+- **Your own nnU-Net model**: select **nnunet**, choose its folder and click **+ Add channel** for each extra input, in the channel order from training.
+- **PET** must be in SUV. The module warns when the values look like activity.
 
-If a model returns an empty mask, Slicer reports **No structures found** and leaves the scene unchanged.
-
-### Model inputs
-
-- **FleXray**, **FlexibleUNet**, and **SAM3**: FleXray takes a single radiograph, FlexibleUNet takes an RGB endoscopy frame, and SAM3 takes a single image with a prompt in **Options** (for example, `{"prompt": "surgical instrument"}`). Slicer imports the combined foreground mask on the original image grid.
-- **BioMedParse**: Enter a text prompt and set the modality in **Options** (for example, `{"modality": "ct", "ct_site": "abdomen"}` for an abdominal CT).
-- **MedSAM2** and **nnInteractive**: Require prompt options in **Options**.
-- **nnU-Net**: For a local single-channel model, select the volume and enter the model folder in **Weights path**. For multi-channel scans, choose the named model to see a selector for each acquisition. When Slicer reverses slice order while loading a NIfTI file, the module restores the original order for nnU-Net if all inputs still match that grid, reading the file header and exporting the current voxels (including edits).
-- **MRSegmentator**: Uses local MLX weights for the 1.2 base model in `~/.cache/medmlx/mrsegmentator/1.2-base`. Set `weights_path` in **Options** to use another folder.
-- **Use mirroring (slower)**: Appears when the selected model supports test-time mirroring and resets to unchecked whenever you switch models. Check it to average predictions on flipped copies of the scan; this can change the mask. If checked and the model reports no flips, the result message notes that the weights do not use mirroring. Entering `use_mirroring` in **Options** moves that setting to the checkbox when you finish editing.
+MedMLX runs one model at a time. End a live session before you start another model outside Slicer.
 
 ## Updates, logs, privacy and removal
 
@@ -65,14 +91,15 @@ Open **MedMLX install** at the bottom of the module:
 - **Restart** restarts the local MedMLX server.
 - **Uninstall** removes the private install in `~/Library/Application Support/MedMLX/Slicer`. Cached model weights remain in `~/.cache/huggingface` and `~/.cache/medmlx`, and server configuration remains in `~/.config/medmlx`.
 
-The server started by the module stops when Slicer quits. Each run writes temporary volume exports and masks to a temporary folder under Slicer's temporary directory and removes that folder when the run completes, is cancelled, or the module closes.
+The server started by the module stops when Slicer quits. Each run writes temporary volume exports and masks to a temporary folder under Slicer's temporary directory and removes that folder when the run or live session ends.
 
 Logs and screenshots can contain file paths, volume names, or patient metadata. Remove any identifying information before attaching them to bug reports.
 
 ## Development
 
 - Checks: `uv run ruff check`, `uv run pyright`, `uv run pytest`.
-- **Reload and Test** checks that NIfTI volumes and PNG frames preserve their alignment through export and mask import, including under a parent transform.
+- **Reload and Test** checks geometry, colors, cropping, tables, images and prompts on synthetic data. It needs no server.
+- `scripts/verify_slicer_live.py` runs the same paths in Slicer, and real models with `--live`.
 - Set `MEDMLX_SLICER_HOME` to move the private install directory when testing a clean install.
 
 ## Citation and license

@@ -23,6 +23,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.request
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
@@ -43,7 +44,7 @@ UV_BINARY_SHA256 = "0f333833a6d011710d3edc0e45b55d3d934aef15bb83a25b29848c241ac5
 PYTHON_VERSION = "3.13"
 PACKAGE = "medmlx"
 # Releases this module works with. Change the three together.
-PACKAGE_SPEC = "medmlx[segment,mcp]>=0.18,<0.19"
+PACKAGE_SPEC = "medmlx[segment,vision,mcp]>=0.18,<0.19"
 MIN_COMPATIBLE_VERSION = (0, 18, 0)
 MAX_COMPATIBLE_VERSION = (0, 19, 0)  # excluded
 PYPI_URL = "https://pypi.org/pypi/medmlx/json"
@@ -250,6 +251,47 @@ def installed_version(home: Home) -> str | None:
     return result.stdout.strip() or None if result.returncode == 0 else None
 
 
+def executable_version(executable: Path, home: Home | None = None) -> str | None:
+    """Probe the selected command, including uv tool links to a private environment."""
+    try:
+        if home is not None and executable == home.medmlx and home.tool_python.is_file():
+            return installed_version(home)
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            return None
+        command = executable.resolve(strict=True)
+        # The 0.18 CLI has no --version. Its console script and Python share a
+        # virtual environment. Isolated mode excludes user packages and the cwd.
+        python = command.with_name("python")
+        if python.is_file() and (command.parent.parent / "pyvenv.cfg").is_file():
+            args = [
+                str(python),
+                "-I",
+                "-c",
+                "import importlib.metadata as m; print(m.version('medmlx'))",
+            ]
+        else:
+            args = [str(command), "--version"]
+        result = subprocess.run(
+            native_command(args),
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            env=clean_environment(os.environ, home),
+            check=False,
+            timeout=15,
+        )
+    except (MedMLXError, OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None
+    match = re.fullmatch(
+        r"(?:medmlx\s+)?(\d+(?:\.\d+)+(?:\.post\d+)?)", result.stdout.strip(), re.IGNORECASE
+    )
+    return match[1] if result.returncode == 0 and match else None
+
+
+def is_compatible_version(version: str) -> bool:
+    return MIN_COMPATIBLE_VERSION <= version_key(version)[0] < MAX_COMPATIBLE_VERSION
+
+
 def _read_url(url: str, timeout: float) -> str:
     if sys.platform == "darwin":
         result = subprocess.run(
@@ -285,7 +327,7 @@ def latest_version(timeout: float = 10.0) -> str:
         version
         for version, files in releases.items()
         if re.fullmatch(r"\d+(\.\d+)*(\.post\d+)?", version)
-        and MIN_COMPATIBLE_VERSION <= version_key(version)[0] < MAX_COMPATIBLE_VERSION
+        and is_compatible_version(version)
         and isinstance(files, list)
         and any(
             cast("dict[str, object]", file).get("yanked") is not True
@@ -319,14 +361,25 @@ def _sha256_file(path: Path) -> str:
 
 
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
+    if proc.returncode is not None:
         return
-    if sys.platform == "darwin":
-        with suppress(ProcessLookupError, PermissionError):
+    with suppress(ProcessLookupError):
+        if sys.platform == "darwin":
             os.killpg(proc.pid, signal.SIGTERM)
+            # A grandchild can keep the output pipe open after the leader
+            # exits. Reap the leader and wait for the whole session's group.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                proc.poll()
+                os.killpg(proc.pid, 0)
+                time.sleep(0.05)
+            os.killpg(proc.pid, signal.SIGKILL)
             return
-    with suppress(OSError):
         proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 def _has_user_symlink(path: Path) -> bool:
@@ -380,7 +433,14 @@ class Installer:
         if marker.is_file():
             return
         entries = {entry.name for entry in root.iterdir()}
-        if entries <= set(_MANAGED_ENTRIES):
+        if not entries or (
+            entries <= set(_MANAGED_ENTRIES)
+            and (
+                (root / "tools" / PACKAGE).is_dir()
+                or self.home.medmlx.is_file()
+                or self.home.uv.is_file()
+            )
+        ):
             return
         if for_install:
             raise MedMLXError(
@@ -658,15 +718,20 @@ class Installer:
 
         watcher = threading.Thread(target=watch_cancel, daemon=True)
         watcher.start()
-        for line in cast("IO[str]", proc.stdout):
-            self._write(line)
-            lines.append(line.rstrip())
-            text = _uv_status(line)
-            if text:
-                progress(text, None)
-        proc.wait()
-        stop.set()
-        watcher.join()
+        try:
+            with cast("IO[str]", proc.stdout) as stdout:
+                for line in stdout:
+                    self._write(line)
+                    lines.append(line.rstrip())
+                    text = _uv_status(line)
+                    if text:
+                        progress(text, None)
+            proc.wait()  # Keep cancellation active if the child closes stdout early.
+        finally:
+            stop.set()
+            watcher.join()
+            _terminate_process(proc)
+            proc.wait()
         if self.cancel.is_set():
             raise MedMLXCancelledError("Setup was cancelled")
         if proc.returncode != 0:
