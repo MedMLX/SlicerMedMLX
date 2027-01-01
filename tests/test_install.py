@@ -13,6 +13,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -25,7 +26,7 @@ from MedMLXLib.install import (
     latest_version,
     version_key,
 )
-from MedMLXLib.server import LocalServer, free_port
+from MedMLXLib.server import LocalServer, free_port, shared_server
 
 # Variables 3D Slicer 5.13 sets in its own process, observed with os.environ.
 _SLICER_ENV = {
@@ -64,6 +65,51 @@ def test_child_environment_drops_slicer_python_and_keeps_user_settings(tmp_path:
 
 def _installer(root: Path) -> Installer:
     return Installer(Home(root), threading.Event())
+
+
+def test_shared_server_coordinates_runs_and_maintenance(tmp_path: Path) -> None:
+    server = shared_server(Home(tmp_path))
+    assert shared_server(Home(tmp_path)) is server
+    assert shared_server(Home(tmp_path / "other")) is not server
+    before = server.generation
+    with (
+        server.run_scope(),
+        pytest.raises(MedMLXError, match="is active"),
+        server.maintenance_scope(),
+    ):
+        pass
+    with server.maintenance_scope():
+        with pytest.raises(MedMLXError, match="updating, restarting"), server.run_scope():
+            pass
+        with pytest.raises(MedMLXError, match="is active"), server.maintenance_scope():
+            pass
+    assert server.generation == before + 1
+
+
+def test_upgrade_requests_the_radiomics_runtime(tmp_path: Path) -> None:
+    installer = _installer(tmp_path)
+    installer.home.uv.parent.mkdir()
+    installer.home.uv.touch()
+    with (
+        patch("MedMLXLib.install.installed_version", return_value="0.18.0"),
+        patch.object(installer, "_uv_is_verified", return_value=True),
+        patch.object(installer, "_run") as run,
+    ):
+        installer.upgrade(lambda _text, _fraction: None)
+    assert run.call_args.args[0][-1] == "medmlx[segment,vision,mcp]>=0.18,<0.19"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="starts the server as arm64 with arch")
+def test_stop_during_startup_cancels_cleanly(tmp_path: Path) -> None:
+    exe = tmp_path / "medmlx"
+    exe.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    exe.chmod(0o755)
+    server = LocalServer(Home(tmp_path), port=free_port())
+    threading.Timer(0.3, server.stop).start()
+    started = time.monotonic()
+    with pytest.raises(MedMLXCancelledError):
+        server.connect_or_start(exe, threading.Event(), timeout=30)
+    assert time.monotonic() - started < 10
 
 
 def test_uninstall_removes_only_what_setup_created(tmp_path: Path) -> None:
@@ -318,7 +364,8 @@ def test_early_exit_explains_a_missing_mcp_extra(tmp_path: Path, output: str, hi
     with pytest.raises(MedMLXError) as raised:
         server.connect_or_start(exe, threading.Event(), timeout=30)
     assert output in str(raised.value)
-    assert ('uv tool install --python 3.13 "medmlx[segment,mcp]"' in str(raised.value)) is hinted
+    hint = 'uv tool install --python 3.13 "medmlx[segment,vision,mcp]"'
+    assert (hint in str(raised.value)) is hinted
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="starts the server as arm64 with arch")

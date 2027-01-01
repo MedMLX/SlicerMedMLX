@@ -43,7 +43,7 @@ UV_BINARY_SHA256 = "0f333833a6d011710d3edc0e45b55d3d934aef15bb83a25b29848c241ac5
 PYTHON_VERSION = "3.13"
 PACKAGE = "medmlx"
 # Releases this module works with. Change the three together.
-PACKAGE_SPEC = "medmlx[segment,mcp]>=0.18,<0.19"
+PACKAGE_SPEC = "medmlx[segment,vision,mcp]>=0.18,<0.19"
 MIN_COMPATIBLE_VERSION = (0, 18, 0)
 MAX_COMPATIBLE_VERSION = (0, 19, 0)  # excluded
 PYPI_URL = "https://pypi.org/pypi/medmlx/json"

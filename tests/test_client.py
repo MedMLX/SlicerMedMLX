@@ -205,12 +205,28 @@ def test_tool_error_text_reaches_the_user() -> None:
 
 def test_list_models_pages() -> None:
     def list_models(arguments: dict[str, object]) -> dict[str, object]:
+        assert arguments["task"] == "segmentation"
         first = arguments["offset"] == 0
         row = {"id": "a" if first else "b", "task": "segmentation", "summary": "s"}
         return _text({"models": [row], "has_more": first})
 
     with _server({"list_models": list_models}) as endpoint:
         assert [m.id for m in McpHttpClient(endpoint).list_models()] == ["a", "b"]
+
+
+def test_has_model_searches_across_pages_for_task() -> None:
+    def list_models(arguments: dict[str, object]) -> dict[str, object]:
+        if arguments["task"] == "segmentation":
+            return _text({"models": [{"id": "segmenter"}]})
+        assert arguments["task"] == "feature-extraction"
+        first = arguments["offset"] == 0
+        row = {"id": "merlin" if first else "mlxradiomics"}
+        return _text({"models": [row], "has_more": first})
+
+    with _server({"list_models": list_models}) as endpoint:
+        client = McpHttpClient(endpoint)
+        assert client.has_model("mlxradiomics", task="feature-extraction")
+        assert not client.has_model("mlxradiomics", task="segmentation")
 
 
 def test_list_models_reads_replacement_and_species() -> None:

@@ -1,7 +1,7 @@
 [project]
 name = "slicer-medmlx"
 version = "0.1.0"
-description = "3D Slicer extension for running MedMLX segmentation models on Apple Silicon"
+description = "3D Slicer extension for MedMLX segmentation and radiomics on Apple Silicon"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.9"
@@ -24,7 +24,7 @@ addopts = "--strict-config --strict-markers --import-mode=importlib"
 [tool.ruff]
 line-length = 100
 target-version = "py39"
-src = ["MedMLX", "tests"]
+src = ["MedMLX", "MedMLXRadiomics", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251", "TID252", "ANN401"]
@@ -37,7 +37,7 @@ ban-relative-imports = "all"
 "typing_extensions.Any" = { msg = "Use a precise type and parse untyped values at the boundary." }
 
 [tool.pyright]
-include = ["MedMLX", "tests"]
+include = ["MedMLX", "MedMLXRadiomics", "tests"]
 venvPath = "."
 venv = ".venv"
 extraPaths = ["MedMLX"]

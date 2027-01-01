@@ -42,7 +42,6 @@ from MedMLXLib.client import (
 )
 from MedMLXLib.install import (
     INSTALL_STEPS,
-    Home,
     Installer,
     default_home,
     find_medmlx,
@@ -53,7 +52,7 @@ from MedMLXLib.install import (
     platform_problem,
     version_key,
 )
-from MedMLXLib.server import LocalServer
+from MedMLXLib.server import shared_server
 
 if TYPE_CHECKING:
     from slicer.ScriptedLoadableModule import ModuleParent
@@ -137,13 +136,6 @@ _ACTION = "#ae2038"
 _ACTION_HOVER = "#c32943"
 _SETTINGS = "MedMLX"
 _LABEL_WIDTH = 64
-
-# One server per Slicer process: new widgets reuse it.
-_servers: dict[Path, LocalServer] = {}
-
-
-def _server(home: Home) -> LocalServer:
-    return _servers.setdefault(home.root, LocalServer(home))
 
 
 class MedMLX(_slm.ScriptedLoadableModule):
@@ -359,11 +351,13 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
         _slm.ScriptedLoadableModuleWidget.__init__(self, parent)
         self.logic = MedMLXLogic()
         self.home = default_home()
-        self.server = _server(self.home)
+        self.server = shared_server(self.home)
         self._calls: queue.Queue[Callable[[], None]] = queue.Queue()
         self._timer: qt.QTimer | None = None
         self._cancel = threading.Event()
+        self._disposed = False
         self._busy = ""  # "", "check", "install", "update", "uninstall", "run"
+        self._serverGeneration = self.server.generation
         self._models: list[ModelInfo] = []
         self._details: dict[str, ModelDetails] = {}
         self._inputWidgets: dict[str, slicer.qMRMLNodeComboBox] = {}
@@ -411,6 +405,14 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
         slicer.app.aboutToQuit.connect(self.server.stop)
         self._showState("checking")
         if not slicer.app.testingEnabled():  # the tests only build the panel
+            self._check()
+
+    def enter(self) -> None:
+        """Refresh when the MedMLX Radiomics panel changed the shared install or server."""
+        if slicer.app.testingEnabled() or self._busy:
+            return
+        if self.server.generation != self._serverGeneration:
+            self._showState("checking")
             self._check()
 
     def _buildHeader(self) -> qt.QHBoxLayout:
@@ -647,32 +649,59 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
 
     def cleanup(self) -> None:
         """Stop work started by this panel. The server stops when Slicer quits."""
+        self._disposed = True
         self._cancel.set()
         if self._timer is not None:
             self._timer.stop()
-        self._removeRunDir()
+        if self._busy != "run":
+            self._removeRunDir()
 
     # ------------------------------------------------------------------ worker plumbing
 
     def _post(self, call: Callable[[], None]) -> None:
         """Queue ``call`` for the main thread; worker threads never touch Qt or MRML."""
-        self._calls.put(call)
+        if not self._disposed:
+            self._calls.put(call)
 
     def _work(self, kind: str, task: Callable[[], None]) -> None:
         self._busy = kind
         self._cancel = threading.Event()
 
+        def finish_failure(summary: str, detail: str, *, cancelled: bool = False) -> None:
+            alive = False
+            version: str | None = None
+            executable: Path | None = None
+            if kind == "uninstall":
+                try:
+                    version = installed_version(self.home)
+                except MedMLXError:
+                    version = None
+                executable = find_medmlx(self.home)
+            elif kind not in ("install", "update") or not cancelled:
+                alive = self.server.alive()
+            self._post(
+                lambda: self._failed(
+                    kind,
+                    summary,
+                    detail,
+                    cancelled=cancelled,
+                    server_alive=alive,
+                    uninstall_version=version,
+                    uninstall_executable=executable,
+                )
+            )
+
         def body() -> None:
             try:
                 task()
             except MedMLXCancelledError:
-                self._post(lambda: self._failed(kind, "Cancelled.", "", cancelled=True))
+                finish_failure("Cancelled.", "", cancelled=True)
             except MedMLXError as error:
                 text = str(error)
-                self._post(lambda: self._failed(kind, text.splitlines()[0], text))
+                finish_failure(text.splitlines()[0], text)
             except Exception:  # shown to the user with the traceback, never swallowed
                 detail = traceback.format_exc()
-                self._post(lambda: self._failed(kind, "Something went wrong.", detail))
+                finish_failure("Something went wrong.", detail)
 
         threading.Thread(target=body, daemon=True).start()
 
@@ -761,16 +790,27 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
         box.setDetailedText(self._errorDetail)
         box.exec()
 
-    def _failed(self, kind: str, summary: str, detail: str, *, cancelled: bool = False) -> None:
+    def _failed(
+        self,
+        kind: str,
+        summary: str,
+        detail: str,
+        *,
+        cancelled: bool = False,
+        server_alive: bool = False,
+        uninstall_version: str | None = None,
+        uninstall_executable: Path | None = None,
+    ) -> None:
         self._busy = ""
         self._runStarted = 0.0
+        self._serverGeneration = self.server.generation
         if kind == "run":
             self._removeRunDir()
             self._setRunning(False)
             self.runStatus.setText(
                 f'<span style="color:{_muted()}">Cancelled.</span>' if cancelled else ""
             )
-            self._showState("ready" if self.server.alive() else "error")
+            self._showState("ready" if server_alive else "error")
         elif kind in ("install", "update") and cancelled:
             # Cancel can arrive after the files are in place, or with the server stopped.
             self._setRunning(False)
@@ -787,14 +827,14 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
         elif kind == "uninstall":
             self._models = []
             self._details.clear()
-            self._version = installed_version(self.home)
-            self.server.executable = find_medmlx(self.home)
+            self._version = uninstall_version
+            self.server.executable = uninstall_executable
             self.modelCombo.clear()
             self._showState("error" if self._version else "absent")
         else:
             self._setRunning(False)
             self.runStatus.setText("")
-            self._showState("ready" if self._models and self.server.alive() else "error")
+            self._showState("ready" if self._models and server_alive else "error")
         self.updateButton.setText("Check for updates")
         if not cancelled:
             self._showError(summary, detail)
@@ -843,6 +883,7 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
 
     def _absent(self) -> None:
         self._busy = ""
+        self._serverGeneration = self.server.generation
         self._version = None
         self._models = []
         self._showState("absent")
@@ -854,6 +895,7 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
 
     def _ready(self, models: list[ModelInfo]) -> None:
         self._busy = ""
+        self._serverGeneration = self.server.generation
         self._models = models
         self._details.clear()
         self.showAllCheck.setVisible(any(m.superseded_by or m.species != "human" for m in models))
@@ -922,12 +964,13 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
             self._post(show)
 
         def task() -> None:
-            installer.cancel = self._cancel
-            version = installer.install(on_step, progress)
-            self._post(lambda: self._installed(version))
-            self.server.connect_or_start(self.home.medmlx, self._cancel)
-            models = McpHttpClient(self.server.endpoint).list_models()
-            self._post(lambda: self._ready(models))
+            with self.server.maintenance_scope():
+                installer.cancel = self._cancel
+                version = installer.install(on_step, progress)
+                self._post(lambda: self._installed(version))
+                self.server.connect_or_start(self.home.medmlx, self._cancel)
+                models = McpHttpClient(self.server.endpoint).list_models()
+                self._post(lambda: self._ready(models))
 
         self._work("install", task)
 
@@ -1258,11 +1301,18 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
             self._post(lambda: self._runProgress(text, fraction))
 
         def task() -> None:
-            self.server.connect_or_start(
-                self.server.executable or find_medmlx(self.home), self._cancel
-            )
-            result = run_model(self.server.endpoint, details.id, arguments, self._cancel, status)
-            self._post(lambda: self._finish(result))
+            try:
+                with self.server.run_scope():
+                    self.server.connect_or_start(
+                        self.server.executable or find_medmlx(self.home), self._cancel
+                    )
+                    result = run_model(
+                        self.server.endpoint, details.id, arguments, self._cancel, status
+                    )
+                self._post(lambda: self._finish(result))
+            finally:
+                if self._disposed:
+                    shutil.rmtree(run_dir, ignore_errors=True)
 
         self._work("run", task)
 
@@ -1441,13 +1491,14 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
             self._post(lambda: self._showUpdateText(text))
 
         def task() -> None:
-            installer.cancel = self._cancel
-            self.server.stop()
-            version = installer.upgrade(progress)
-            self._post(lambda: self._updated(version))
-            self.server.connect_or_start(self.home.medmlx, self._cancel)
-            models = McpHttpClient(self.server.endpoint).list_models()
-            self._post(lambda: self._ready(models))
+            with self.server.maintenance_scope():
+                installer.cancel = self._cancel
+                self.server.stop()
+                version = installer.upgrade(progress)
+                self._post(lambda: self._updated(version))
+                self.server.connect_or_start(self.home.medmlx, self._cancel)
+                models = McpHttpClient(self.server.endpoint).list_models()
+                self._post(lambda: self._ready(models))
 
         self._work("update", task)
         self._showUpdateText("Stopping the server")
@@ -1465,9 +1516,19 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
         """Stop and start the server this panel owns."""
         if self._busy:
             return
-        self.server.stop()
+        self._clearError()
         self._showState("starting")
-        self._check()
+        self.runStatus.setText(f'<span style="color:{_muted()}">Restarting MedMLX…</span>')
+
+        def task() -> None:
+            with self.server.maintenance_scope():
+                self.server.stop()
+                executable = self.server.executable or find_medmlx(self.home)
+                self.server.connect_or_start(executable, self._cancel)
+                models = McpHttpClient(self.server.endpoint).list_models()
+                self._post(lambda: self._ready(models))
+
+        self._work("check", task)
 
     def onOpenLogs(self) -> None:
         self.home.logs.mkdir(parents=True, exist_ok=True)
@@ -1493,9 +1554,10 @@ class MedMLXWidget(_slm.ScriptedLoadableModuleWidget):
         self._showState("removing")
 
         def task() -> None:
-            self.server.stop()
-            Installer(self.home, self._cancel).uninstall()
-            self._post(self._uninstalled)
+            with self.server.maintenance_scope():
+                self.server.stop()
+                Installer(self.home, self._cancel).uninstall()
+                self._post(self._uninstalled)
 
         self._work("uninstall", task)
 
