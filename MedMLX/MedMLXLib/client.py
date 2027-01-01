@@ -653,6 +653,10 @@ class McpHttpClient:
             if not rows or not page.get("has_more"):
                 return models
 
+    def has_model(self, model_id: str, *, task: str) -> bool:
+        """Whether ``model_id`` is listed for ``task`` on this server."""
+        return any(model.id == model_id for model in self.list_models(task=task))
+
     def describe(self, model_id: str) -> ModelDetails:
         """The model's inputs, prompts, memory and label count."""
         return parse_model_details(self.call_tool("describe_model", {"model_id": model_id}))

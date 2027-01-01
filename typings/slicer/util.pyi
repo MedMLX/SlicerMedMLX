@@ -1,9 +1,21 @@
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
+from types import TracebackType
+
 import numpy as np
 import qt
 import slicer
 from numpy.typing import NDArray
+
+class NodeModify(AbstractContextManager[None]):
+    def __init__(self, node: slicer.vtkMRMLNode) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None: ...
 
 def loadLabelVolume(
     filename: str, properties: dict[str, object] = ...
@@ -15,10 +27,14 @@ def confirmOkCancelDisplay(text: str, windowTitle: str = "") -> bool: ...
 def mainWindow() -> qt.QWidget: ...
 def getNodesByClass(class_name: str) -> list[slicer.vtkMRMLScalarVolumeNode]: ...
 def setSliceViewerLayers(
-    background: slicer.vtkMRMLScalarVolumeNode | None = None, fit: bool = False
+    background: slicer.vtkMRMLScalarVolumeNode | None = None,
+    foreground: slicer.vtkMRMLScalarVolumeNode | None = None,
+    foregroundOpacity: float | None = None,
+    fit: bool = False,
 ) -> None: ...
 def addVolumeFromArray(array: object) -> slicer.vtkMRMLScalarVolumeNode: ...
 def arrayFromVolume(volume: slicer.vtkMRMLScalarVolumeNode) -> NDArray[np.generic]: ...
+def updateVolumeFromArray(volume: slicer.vtkMRMLScalarVolumeNode, array: object) -> None: ...
 def loadVolume(
     filename: str, properties: dict[str, object] = ...
 ) -> slicer.vtkMRMLScalarVolumeNode: ...
@@ -27,3 +43,9 @@ def arrayFromSegmentBinaryLabelmap(
     segment_id: str,
     reference_volume: slicer.vtkMRMLScalarVolumeNode,
 ) -> NDArray[np.uint8]: ...
+def updateSegmentBinaryLabelmapFromArray(
+    narray: object,
+    segmentation: slicer.vtkMRMLSegmentationNode,
+    segment_id: str,
+    reference_volume: slicer.vtkMRMLScalarVolumeNode,
+) -> None: ...

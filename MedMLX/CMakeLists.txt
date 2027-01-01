@@ -7,6 +7,7 @@ set(MODULE_PYTHON_SCRIPTS
   MedMLXLib/__init__.py
   MedMLXLib/client.py
   MedMLXLib/install.py
+  MedMLXLib/radiomics.py
   MedMLXLib/server.py
 )
 
