@@ -23,6 +23,13 @@ from MedMLXLib.install import Home, clean_environment, native_command
 
 DEFAULT_PORT = 8766
 
+# What a medmlx installed without its mcp extra prints before it exits.
+_MISSING_MCP = ("medmlx[mcp]", "No module named 'mcp", "metadata was found for mcp")
+_MCP_HINT = (
+    "Install MedMLX with the segment and mcp extras: "
+    'uv tool install --python 3.13 "medmlx[segment,mcp]"'
+)
+
 # Runs "$@" (the server) and stops it when the parent PID or the server goes away.
 # `sleep & wait` keeps the TERM trap responsive while waiting.
 _WATCHDOG = """
@@ -113,8 +120,8 @@ class LocalServer:
         )
         env = clean_environment(os.environ, self.home)
         env["MEDMLX_PARENT_PID"] = str(os.getpid())
-        with self.log_path.open("ab") as log:
-            log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(command)}\n".encode())
+        with self.log_path.open("wb") as log:  # keep one session, so the log cannot grow forever
+            log.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(command)}\n".encode())
             self._proc = subprocess.Popen(
                 ["/bin/sh", "-c", _WATCHDOG, "medmlx-watchdog", *command],
                 stdin=subprocess.DEVNULL,
@@ -134,7 +141,11 @@ class LocalServer:
                 raise MedMLXCancelledError("Cancelled")
             if self._proc.poll() is not None:
                 self._proc = None
-                raise MedMLXError("The MedMLX server stopped while starting.\n" + self.log_tail())
+                tail = self.log_tail()
+                message = f"The MedMLX server stopped while starting.\n{tail}"
+                if any(text in tail for text in _MISSING_MCP):
+                    message += f"\n{_MCP_HINT}"
+                raise MedMLXError(message)
             if time.monotonic() > deadline:
                 self.stop()
                 raise MedMLXError("The MedMLX server did not start in time.\n" + self.log_tail())

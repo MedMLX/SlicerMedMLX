@@ -11,10 +11,13 @@ Standard library only; call from a worker thread. Nothing here touches Slicer or
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -22,7 +25,7 @@ import tempfile
 import threading
 import urllib.request
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, cast
@@ -33,9 +36,16 @@ UV_VERSION = "0.13.7"
 UV_URL = (
     f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-aarch64-apple-darwin.tar.gz"
 )
+# Digest of that archive, published next to it as uv-aarch64-apple-darwin.tar.gz.sha256.
+UV_SHA256 = "81b811b57e4624df7ed3aac148e0359100d9962f3d9dce00aec533dc2e086731"
+# Digest of the uv executable extracted from that archive.
+UV_BINARY_SHA256 = "0f333833a6d011710d3edc0e45b55d3d934aef15bb83a25b29848c241ac513b4"
 PYTHON_VERSION = "3.13"
 PACKAGE = "medmlx"
-PACKAGE_SPEC = "medmlx[segment,mcp]"
+# Releases this module works with. Change the three together.
+PACKAGE_SPEC = "medmlx[segment,mcp]>=0.18,<0.19"
+MIN_COMPATIBLE_VERSION = (0, 18, 0)
+MAX_COMPATIBLE_VERSION = (0, 19, 0)  # excluded
 PYPI_URL = "https://pypi.org/pypi/medmlx/json"
 MIN_MACOS = (14, 0)
 
@@ -58,6 +68,22 @@ _KEEP = frozenset(
 _KEEP_PREFIXES = ("LC_", "HF_", "HUGGING_FACE_", "MEDMLX_")
 _PROXY = frozenset({"http_proxy", "https_proxy", "no_proxy", "all_proxy"})
 _SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+# Everything setup creates in the install folder, and all that uninstall removes.
+_MANAGED_ENTRIES = ("uv", "python", "tools", "bin", "cache", "logs")
+INSTALL_MARKER = ".medmlx-slicer-install"
+_SYSTEM_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
+# Slicer's Python trusts only its bundled certificates. macOS's curl also trusts the keychain,
+# where hospitals install their proxy's certificate. -q ignores the user's ~/.curlrc.
+_CURL = (
+    "/usr/bin/curl",
+    "-q",
+    "--fail",
+    "--silent",
+    "--show-error",
+    "--location",
+    "--proto-redir",
+    "=https",
+)
 
 Progress = Callable[[str, "float | None"], None]
 """Status line and step fraction in ``[0, 1]`` (``None`` while the length is unknown)."""
@@ -99,7 +125,7 @@ class Home:
             "UV_CACHE_DIR": str(self.root / "cache"),
             "UV_PYTHON_PREFERENCE": "only-managed",
             "UV_NO_CONFIG": "1",
-            "UV_NATIVE_TLS": "1",  # trust the macOS keychain, as hospital proxies require
+            "UV_SYSTEM_CERTS": "1",  # trust the macOS keychain, as hospital proxies require
             "UV_NO_PROGRESS": "1",
         }
 
@@ -146,9 +172,13 @@ def native_command(command: list[str]) -> list[str]:
 def _sysctl(name: str) -> str:
     try:
         return subprocess.run(
-            ["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True, check=False
+            ["/usr/sbin/sysctl", "-n", name],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
         ).stdout.strip()
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return ""
 
 
@@ -200,46 +230,114 @@ def installed_version(home: Home) -> str | None:
     """Version of ``medmlx`` in the private install, or ``None`` if it is not installed."""
     if not (home.medmlx.exists() and home.tool_python.exists()):
         return None
-    result = subprocess.run(
-        native_command(
-            [
-                str(home.tool_python),
-                "-c",
-                "import importlib.metadata as m; print(m.version('medmlx'))",
-            ]
-        ),
-        capture_output=True,
-        text=True,
-        env=clean_environment(os.environ, home),
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            native_command(
+                [
+                    str(home.tool_python),
+                    "-c",
+                    "import importlib.metadata as m; print(m.version('medmlx'))",
+                ]
+            ),
+            capture_output=True,
+            text=True,
+            env=clean_environment(os.environ, home),
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise MedMLXError("MedMLX did not report its version within 30 seconds.") from error
     return result.stdout.strip() or None if result.returncode == 0 else None
 
 
+def _read_url(url: str, timeout: float) -> str:
+    if sys.platform == "darwin":
+        result = subprocess.run(
+            [*_CURL, "--max-time", str(timeout), url],
+            capture_output=True,
+            encoding="utf-8",
+            env=clean_environment(os.environ),
+            check=False,
+            timeout=timeout + 5,
+        )
+        if result.returncode:
+            raise OSError(result.stderr.strip() or f"curl failed (exit {result.returncode})")
+        return result.stdout
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return response.read().decode("utf-8")
+
+
 def latest_version(timeout: float = 10.0) -> str:
-    """Newest ``medmlx`` release on PyPI."""
-    opener = urllib.request.build_opener()
+    """Newest ``medmlx`` release on PyPI that :data:`PACKAGE_SPEC` allows.
+
+    Skips prereleases and yanked releases, which uv would not install.
+    """
     try:
-        with opener.open(PYPI_URL, timeout=timeout) as response:
-            payload: object = json.loads(response.read().decode("utf-8"))
-    except OSError as error:
-        raise MedMLXError(f"Could not reach PyPI to check for updates: {error}") from error
-    info = cast("dict[str, object]", payload).get("info") if isinstance(payload, dict) else None
-    version = cast("dict[str, object]", info).get("version") if isinstance(info, dict) else None
-    if not isinstance(version, str):
-        raise MedMLXError("PyPI returned no medmlx version")
-    return version
+        payload: object = json.loads(_read_url(PYPI_URL, timeout))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise MedMLXError(f"Could not reach PyPI to check for updates.\n{error}") from error
+    except ValueError as error:
+        raise MedMLXError("PyPI sent a reply that could not be read.") from error
+    fields = cast("dict[str, object]", payload) if isinstance(payload, dict) else {}
+    found = fields.get("releases")
+    releases = cast("dict[str, object]", found) if isinstance(found, dict) else {}
+    compatible = [
+        version
+        for version, files in releases.items()
+        if re.fullmatch(r"\d+(\.\d+)*(\.post\d+)?", version)
+        and MIN_COMPATIBLE_VERSION <= version_key(version)[0] < MAX_COMPATIBLE_VERSION
+        and isinstance(files, list)
+        and any(
+            cast("dict[str, object]", file).get("yanked") is not True
+            for file in cast("list[object]", files)
+            if isinstance(file, dict)
+        )
+    ]
+    if not compatible:
+        raise MedMLXError("PyPI lists no MedMLX release that works with this module.")
+    return max(compatible, key=version_key)
 
 
-def version_key(version: str) -> tuple[int, ...]:
-    """Numeric release tuple for comparing plain ``X.Y.Z`` versions."""
-    parts: list[int] = []
-    for part in version.split("."):
-        digits = "".join(c for c in part if c.isdigit())
-        if not digits:
-            break
-        parts.append(int(digits))
-    return tuple(parts)
+def version_key(version: str) -> tuple[tuple[int, int, int], int]:
+    """Sortable ``((major, minor, micro), post)`` key for plain ``X.Y.Z[.postN]`` versions."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)*)(?:\.post(\d+))?", version.strip())
+    if not match:
+        return ((0, 0, 0), -1)
+    nums = [int(part) for part in match.group(1).split(".")[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    post = int(match.group(2)) if match.group(2) is not None else -1
+    return ((nums[0], nums[1], nums[2]), post)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 16):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _terminate_process(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if sys.platform == "darwin":
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGTERM)
+            return
+    with suppress(OSError):
+        proc.terminate()
+
+
+def _has_user_symlink(path: Path) -> bool:
+    """Whether ``path`` or an ancestor outside macOS system symlinks is a symlink."""
+    current = path
+    while True:
+        if str(current) not in _SYSTEM_SYMLINKS and current.is_symlink():
+            return True
+        if current.parent == current:
+            return False
+        current = current.parent
 
 
 @dataclass(frozen=True)
@@ -254,7 +352,7 @@ INSTALL_STEPS = (
     Step("uv", "Download the installer"),
     Step("python", f"Install Python {PYTHON_VERSION}"),
     Step("medmlx", "Install MedMLX"),
-    Step("check", "Check Metal"),
+    Step("check", "Check the GPU"),
 )
 
 
@@ -268,12 +366,52 @@ class Installer:
 
     # -- public operations ---------------------------------------------------------------
 
+    def _assert_managed_root(self, *, for_install: bool) -> None:
+        root = self.home.root
+        if _has_user_symlink(root):
+            raise MedMLXError("Refusing to use a symlinked MedMLX install folder.")
+        if not root.exists():
+            return
+        if not root.is_dir():
+            raise MedMLXError("The MedMLX install path is not a folder.")
+        marker = root / INSTALL_MARKER
+        if marker.is_symlink():
+            raise MedMLXError("Refusing to use a symlinked MedMLX install marker.")
+        if marker.is_file():
+            return
+        entries = {entry.name for entry in root.iterdir()}
+        if entries <= set(_MANAGED_ENTRIES):
+            return
+        if for_install:
+            raise MedMLXError(
+                "The MedMLX install folder contains other files. "
+                "Choose an empty folder for MEDMLX_SLICER_HOME."
+            )
+        raise MedMLXError(
+            "Refusing to uninstall from a folder that was not created by MedMLX setup."
+        )
+
+    def _uv_is_verified(self) -> bool:
+        uv = self.home.uv
+        if uv.is_symlink() or not uv.is_file():
+            return False
+        try:
+            return _sha256_file(uv) == UV_BINARY_SHA256
+        except OSError:
+            return False
+
     def install(self, on_step: Callable[[int], None], progress: Progress) -> str:
         """Run every step in :data:`INSTALL_STEPS`; return the installed ``medmlx`` version."""
+        if self.cancel.is_set():
+            raise MedMLXCancelledError("Setup was cancelled")
         problem = platform_problem()
         if problem:
             raise MedMLXError(problem)
+        self._assert_managed_root(for_install=True)
         self.home.root.mkdir(parents=True, exist_ok=True)
+        marker = self.home.root / INSTALL_MARKER
+        if not marker.exists():
+            marker.write_text("medmlx-slicer\n", encoding="utf-8")
         with self._logging("install"):
             on_step(0)
             self._ensure_uv(progress)
@@ -281,7 +419,7 @@ class Installer:
             progress(f"Installing Python {PYTHON_VERSION}", None)
             self._run([str(self.home.uv), "python", "install", PYTHON_VERSION], progress)
             on_step(2)
-            progress("Downloading MedMLX and its models' runtimes", None)
+            progress("Downloading packages", None)
             self._run(
                 [
                     str(self.home.uv),
@@ -295,7 +433,7 @@ class Installer:
                 progress,
             )
             on_step(3)
-            progress("Checking Metal", None)
+            progress("Checking the GPU", None)
             self.check_metal()
         version = installed_version(self.home)
         if version is None:
@@ -303,14 +441,37 @@ class Installer:
         return version
 
     def upgrade(self, progress: Progress) -> str:
-        """Upgrade ``medmlx`` and its runtimes in place; return the new version."""
+        """Upgrade ``medmlx`` and its runtimes in place; return the new version.
+
+        ``uv tool upgrade`` would keep the requirement recorded at install time, and older
+        installs recorded no version limit. Installing the current one replaces it.
+        """
+        if self.cancel.is_set():
+            raise MedMLXCancelledError("Update was cancelled")
         if not self.home.uv.exists():
             raise MedMLXError(
                 "MedMLX was not installed by Slicer; update it where you installed it."
             )
+        self._assert_managed_root(for_install=True)
+        if not self._uv_is_verified():
+            raise MedMLXError(
+                "The MedMLX installer failed its security check and was not run. "
+                "Reinstall MedMLX to replace it."
+            )
         with self._logging("update"):
             progress("Updating MedMLX", None)
-            self._run([str(self.home.uv), "tool", "upgrade", PACKAGE], progress)
+            self._run(
+                [
+                    str(self.home.uv),
+                    "tool",
+                    "install",
+                    "--upgrade",
+                    "--python",
+                    PYTHON_VERSION,
+                    PACKAGE_SPEC,
+                ],
+                progress,
+            )
         version = installed_version(self.home)
         if version is None:
             raise MedMLXError(f"The update failed; see {self.log_path('update')}")
@@ -318,30 +479,71 @@ class Installer:
 
     def check_metal(self) -> None:
         """Ask ``medmlx runtime`` whether MLX reaches the GPU."""
-        result = subprocess.run(
+        if self.cancel.is_set():
+            raise MedMLXCancelledError("Setup was cancelled")
+        proc = subprocess.Popen(
             native_command([str(self.home.medmlx), "runtime"]),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=clean_environment(os.environ, self.home),
-            check=False,
-            timeout=300,
+            start_new_session=True,
         )
-        self._write(result.stdout + result.stderr)
+        stop = threading.Event()
+        timed_out = threading.Event()
+
+        def watch() -> None:
+            deadline = 300.0
+            elapsed = 0.0
+            while not stop.wait(0.2):
+                elapsed += 0.2
+                if self.cancel.is_set():
+                    _terminate_process(proc)
+                    return
+                if elapsed >= deadline:
+                    timed_out.set()
+                    _terminate_process(proc)
+                    return
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
         try:
-            probe: object = json.loads(result.stdout)
+            stdout, stderr = proc.communicate()
+        finally:
+            stop.set()
+            watcher.join()
+        self._write(stdout + stderr)
+        if self.cancel.is_set():
+            raise MedMLXCancelledError("Setup was cancelled")
+        if timed_out.is_set():
+            raise MedMLXError(
+                "MedMLX is installed, but the GPU check did not finish within 5 minutes. Try again."
+            )
+        try:
+            probe: object = json.loads(stdout)
         except ValueError:
             probe = None
         mlx = cast("dict[str, object]", probe).get("mlx") if isinstance(probe, dict) else None
         if not (isinstance(mlx, dict) and cast("dict[str, object]", mlx).get("usable") is True):
-            last = (result.stderr.strip().splitlines() or ["MLX reported no usable Metal device"])[
-                -1
-            ]
+            last = (stderr.strip().splitlines() or ["MLX reported no usable Metal device"])[-1]
             raise MedMLXError(f"MedMLX installed but cannot use the GPU.\n{last}")
 
     def uninstall(self) -> None:
-        """Delete the private install. Cached model weights are kept."""
-        if self.home.root.exists():
-            shutil.rmtree(self.home.root)
+        """Delete what setup created. Cached model weights and other files are kept."""
+        root = self.home.root
+        self._assert_managed_root(for_install=False)
+        if not root.exists():
+            return
+        for name in (*_MANAGED_ENTRIES, INSTALL_MARKER):
+            entry = root / name
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink(missing_ok=True)
+        with suppress(OSError):  # missing, or it holds files setup did not create
+            root.rmdir()
 
     def log_path(self, name: str) -> Path:
         return self.home.logs / f"{name}.log"
@@ -349,7 +551,7 @@ class Installer:
     # -- steps --------------------------------------------------------------------------
 
     def _ensure_uv(self, progress: Progress) -> None:
-        if self._uv_version() == UV_VERSION:
+        if self._uv_is_verified() and self._uv_version() == UV_VERSION:
             progress("Installer ready", 1.0)
             return
         target = self.home.uv.parent
@@ -357,19 +559,29 @@ class Installer:
         with tempfile.TemporaryDirectory(dir=self.home.root) as scratch:
             archive = Path(scratch) / "uv.tar.gz"
             self._download(UV_URL, archive, progress)
+            if _sha256_file(archive) != UV_SHA256:
+                raise MedMLXError(
+                    "The downloaded installer failed its security check and was not used. "
+                    "Try again, or ask your network administrator whether a proxy changes "
+                    "downloads."
+                )
             with tarfile.open(archive) as tar:
                 member = next(
                     (m for m in tar.getmembers() if m.isfile() and Path(m.name).name == "uv"),
                     None,
                 )
                 if member is None:
-                    raise MedMLXError("The uv download did not contain the uv program")
+                    raise MedMLXError("The installer download is incomplete. Try again.")
                 source = tar.extractfile(member)
                 if source is None:
-                    raise MedMLXError("The uv download could not be read")
+                    raise MedMLXError("The installer download is incomplete. Try again.")
                 staged = Path(scratch) / "uv"
                 with source, staged.open("wb") as out:
                     shutil.copyfileobj(source, out)
+            if _sha256_file(staged) != UV_BINARY_SHA256:
+                raise MedMLXError(
+                    "The extracted installer failed its security check and was not used."
+                )
             staged.chmod(0o755)
             os.replace(staged, self.home.uv)
         if self._uv_version() != UV_VERSION:
@@ -378,33 +590,42 @@ class Installer:
     def _uv_version(self) -> str | None:
         if not self.home.uv.exists():
             return None
-        result = subprocess.run(
-            native_command([str(self.home.uv), "--version"]),
-            capture_output=True,
-            text=True,
-            env=clean_environment(os.environ, self.home, uv=True),
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                native_command([str(self.home.uv), "--version"]),
+                capture_output=True,
+                text=True,
+                env=clean_environment(os.environ, self.home, uv=True),
+                check=False,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            return None
         words = result.stdout.split()
         return words[1] if result.returncode == 0 and len(words) > 1 else None
 
     def _download(self, url: str, path: Path, progress: Progress) -> None:
         self._write(f"GET {url}\n")
+
+        def report(done: int, total: int) -> None:
+            if self.cancel.is_set():
+                raise MedMLXCancelledError("Setup was cancelled")
+            progress(
+                f"Downloading the installer ({done / 1e6:.0f} of {total / 1e6:.0f} MB)"
+                if total
+                else "Downloading the installer",
+                min(done / total, 1.0) if total else None,
+            )
+
         try:
-            with urllib.request.urlopen(url, timeout=60) as response, path.open("wb") as out:
-                total = int(response.headers.get("Content-Length") or 0)
-                done = 0
-                while chunk := response.read(1 << 16):
-                    if self.cancel.is_set():
-                        raise MedMLXCancelledError("Setup was cancelled")
-                    out.write(chunk)
-                    done += len(chunk)
-                    progress(
-                        f"Downloading the installer ({done / 1e6:.0f} of {total / 1e6:.0f} MB)"
-                        if total
-                        else "Downloading the installer",
-                        done / total if total else None,
-                    )
+            if sys.platform == "darwin":
+                _curl_download(url, path, report)
+            else:
+                with urllib.request.urlopen(url, timeout=60) as response, path.open("wb") as out:
+                    total = int(response.headers.get("Content-Length") or 0)
+                    while chunk := response.read(1 << 16):
+                        out.write(chunk)
+                        report(out.tell(), total)
         except OSError as error:
             raise MedMLXError(
                 f"Could not download the installer. Check the internet connection.\n{error}"
@@ -412,6 +633,8 @@ class Installer:
 
     def _run(self, command: list[str], progress: Progress) -> None:
         """Run a uv command, streaming its lines to the log and the status line."""
+        if self.cancel.is_set():
+            raise MedMLXCancelledError("Setup was cancelled")
         self._write(f"$ {' '.join(command)}\n")
         proc = subprocess.Popen(
             native_command(command),
@@ -422,14 +645,16 @@ class Installer:
             errors="replace",
             env=clean_environment(os.environ, self.home, uv=True),
             cwd=self.home.root,
+            start_new_session=True,
         )
         lines: list[str] = []
         stop = threading.Event()
 
         def watch_cancel() -> None:
             while not stop.wait(0.2):
-                if self.cancel.is_set() and proc.poll() is None:
-                    proc.terminate()
+                if self.cancel.is_set():
+                    _terminate_process(proc)
+                    return
 
         watcher = threading.Thread(target=watch_cancel, daemon=True)
         watcher.start()
@@ -446,9 +671,15 @@ class Installer:
             raise MedMLXCancelledError("Setup was cancelled")
         if proc.returncode != 0:
             detail = "\n".join(line for line in lines[-12:] if line)
-            raise MedMLXError(
-                f"{command[1]} {command[2]} failed (exit {proc.returncode}).\n{detail}"
-            )
+            if command[1:3] == ["python", "install"]:
+                summary = f"Python could not be installed (exit {proc.returncode})."
+            elif "--upgrade" in command:
+                summary = f"The update failed (exit {proc.returncode})."
+            elif command[1:3] == ["tool", "install"]:
+                summary = f"MedMLX could not be installed (exit {proc.returncode})."
+            else:
+                summary = f"{command[1]} {command[2]} failed (exit {proc.returncode})."
+            raise MedMLXError(f"{summary}\n{detail}" if detail else summary)
 
     # -- logging --------------------------------------------------------------------------
 
@@ -470,6 +701,47 @@ class Installer:
         if self._log:
             self._log.write(text)
             self._log.flush()
+
+
+def _curl_download(url: str, path: Path, report: Callable[[int, int], None]) -> None:
+    """Download ``url`` with curl, calling ``report(done, total)`` in bytes as it runs.
+
+    An exception from ``report`` stops curl. ``total`` is 0 until the server sends it.
+    """
+    headers = path.with_name(f"{path.name}.headers")
+    command = [
+        *_CURL,
+        *("--connect-timeout", "30"),
+        *("--speed-limit", "1", "--speed-time", "60"),  # give up after a minute of silence
+        *("--dump-header", str(headers)),
+        *("--output", str(path)),
+        url,
+    ]
+    with subprocess.Popen(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=clean_environment(os.environ),
+    ) as proc:
+        running = True
+        while running:
+            try:
+                proc.wait(timeout=0.2)
+                running = False
+            except subprocess.TimeoutExpired:
+                pass
+            sent = headers.read_text(encoding="latin-1") if headers.exists() else ""
+            # A redirect comes first, so the last length is the file's.
+            lengths = re.findall(r"(?im)^content-length:\s*(\d+)", sent)
+            try:
+                report(path.stat().st_size if path.exists() else 0, int((lengths or [0])[-1]))
+            except BaseException:
+                proc.kill()
+                raise
+        error = cast("IO[str]", proc.stderr).read().strip()
+    if proc.returncode:
+        raise OSError(error or f"curl failed (exit {proc.returncode})")
 
 
 def _uv_status(line: str) -> str:
