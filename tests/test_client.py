@@ -13,23 +13,37 @@ from pathlib import Path
 import pytest
 
 from MedMLXLib.client import (
+    DetectionBox,
+    ImageSlot,
     InputOption,
     JobResult,
     McpHttpClient,
     MedMLXCancelledError,
     MedMLXConnectionError,
     MedMLXError,
+    ModelReadinessInfo,
+    RunCheckResult,
+    RuntimeInfo,
+    SessionInfo,
     Status,
     build_run_arguments,
     color_for_label,
+    extract_artifacts,
     label_infos,
     matches_acquisition,
+    medsam2_prompt_args,
+    nninteractive_batch_args,
+    nninteractive_box_args,
+    nninteractive_point_args,
     normalize_mcp_url,
+    parse_detections_file,
     parse_extra_arguments,
     parse_job,
     parse_model_details,
     run_model,
+    sam3_prompt_args,
     select_mask,
+    vista3d_prompt_args,
 )
 
 Tool = Callable[[dict[str, object]], dict[str, object]]
@@ -80,8 +94,13 @@ def _server(tools: dict[str, Tool], bearer: str | None = None) -> Generator[str]
                 return
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             method = request["method"]
-            if method == "tools/list":
+            if method == "initialize":
                 result: dict[str, object] = {
+                    "serverInfo": {"name": "medmlx", "version": "0.18.0"},
+                    "instructions": "Path arguments outside this root are rejected.",
+                }
+            elif method == "tools/list":
+                result = {
                     "tools": [{"name": n} for n in ("run_model", "get_job", "describe_model")]
                 }
             else:
@@ -435,8 +454,21 @@ def test_biomedparse_prefers_physical_prompt_labels_over_arrays_and_instances() 
         {"mask": archive, "instances_nifti": label, "mask_nifti": label},
     )
     assert select_mask(result) == ("mask_nifti", "segmentation.nii.gz")
+    masks = extract_artifacts(result, "biomedparse-v2").masks
+    assert [m.role for m in masks] == ["mask_nifti", "instances_nifti"]
+    assert masks[0].is_primary and not any(m.is_npz_masks for m in masks)
     with pytest.raises(MedMLXError):
         select_mask(JobResult({"mask": "segmentation.npz"}, {"mask": archive}))
+
+
+def test_biomedparse_pixel_masks_use_the_prompt_archive() -> None:
+    result = JobResult(
+        {"mask": "segmentation.npz", "probabilities": "probabilities.npz"},
+        {"mask": {"kind": "binary_mask", "labels": [{"value": 1, "name": "liver"}]}},
+    )
+    (mask,) = extract_artifacts(result, "biomedparse-v2").masks
+    assert mask.is_primary and mask.is_npz_masks and not mask.is_npy_instances
+    assert mask.path == "segmentation.npz" and mask.labels[1].name == "liver"
 
 
 def test_label_infos_skip_background_and_color_deterministically() -> None:
@@ -444,7 +476,7 @@ def test_label_infos_skip_background_and_color_deterministically() -> None:
     infos = label_infos(result, "mask")
     assert list(infos) == [3]
     assert infos[3].name == "liver"
-    assert infos[3].color == color_for_label(3)
+    assert infos[3].color == color_for_label(3, "liver")
     colors = {color_for_label(v) for v in range(1, 120)}
     assert len(colors) == 119
 
@@ -454,7 +486,25 @@ def test_argument_assembly_and_endpoint() -> None:
     with pytest.raises(ValueError, match="JSON object"):
         parse_extra_arguments("[1]")
     assert normalize_mcp_url("127.0.0.1:8766") == "http://127.0.0.1:8766/mcp"
-    assert normalize_mcp_url("http://h:1/mcp/") == "http://h:1/mcp"
+    assert normalize_mcp_url("http://localhost:1/mcp/") == "http://localhost:1/mcp"
+    assert normalize_mcp_url("[::1]:8766") == "http://[::1]:8766/mcp"
+    assert McpHttpClient("LOCALHOST:8766").url.lower() == "http://localhost:8766/mcp"
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "example.org",
+        "localhost.example.org",
+        "192.168.1.3",
+        "[2001:db8::1]",
+        "localhost@remote.test",
+        "remote.test@localhost",
+    ],
+)
+def test_client_rejects_non_loopback_endpoints(host: str) -> None:
+    with pytest.raises(ValueError, match="loopback"):
+        McpHttpClient(f"http://{host}:8766/mcp")
 
 
 def _parameter(name: str, annotation: str = "PathLike") -> dict[str, object]:
@@ -697,3 +747,362 @@ def test_other_models_never_receive_a_mirroring_argument() -> None:
     assert model.run_options('{"mode": "fast"}', mirroring=True) == {"mode": "fast"}
     with pytest.raises(ValueError, match="use_mirroring"):
         model.run_options('{"use_mirroring": true}')
+
+
+@pytest.mark.parametrize("model", ["unigradicon", "multigradicon"])
+def test_registration_options_leave_modality_controls_to_the_panel(model: str) -> None:
+    details = parse_model_details(
+        {
+            "id": model,
+            "task": "correspondence",
+            "setup_supported": True,
+            "cohort": "runner:load",
+            "parameters": [
+                _parameter(key)
+                for key in ("moving_path", "fixed_path", "moving_modality", "fixed_modality")
+            ],
+            "input_requirements": [
+                {
+                    "images": {"moving_path": {"modality": "CT"}, "fixed_path": {"modality": "CT"}},
+                    "arguments": {"moving_modality": "ct", "fixed_modality": "ct"},
+                }
+            ],
+        }
+    )
+    assert details.task == "correspondence" and details.cohort_supported and details.setup_supported
+    assert details.options[0].images == (
+        ImageSlot("moving_path", "Moving", ""),
+        ImageSlot("fixed_path", "Fixed", ""),
+    )
+    assert details.options[0].arguments == {}
+    assert [p.name for p in details.parameters] == ["moving_modality", "fixed_modality"]
+    assert details.optional_image_slots == (
+        ImageSlot("moving_segmentation_path", "Moving mask", ""),
+    )
+
+
+def test_optional_workflow_inputs_and_interactive_masks() -> None:
+    measure = parse_model_details({"id": "measure", "task": "workflow"})
+    assert measure.options[0].images == (ImageSlot("image_path", "Scan", ""),)
+    assert measure.optional_image_slots == (ImageSlot("mask_path", "Existing mask", ""),)
+    compare = parse_model_details({"id": "compare-scans", "task": "workflow"})
+    assert compare.options[0].images == (
+        ImageSlot("baseline_path", "Baseline", ""),
+        ImageSlot("followup_path", "Follow-up", ""),
+    )
+    medsam = parse_model_details({"id": "medsam2"})
+    assert medsam.supports_2d and not medsam.uses_pixels
+    assert medsam.optional_image_slots[0].key == "prompt_mask_path"
+    nn = parse_model_details({"id": "nninteractive"})
+    assert nn.optional_image_slots[0].key == "initial_mask_path"
+
+
+def test_artifact_import_groups_all_roles_and_reads_reports(tmp_path: Path) -> None:
+    report = tmp_path / "report.txt"
+    report.write_text("Measurements", encoding="utf-8")
+    labels: dict[str, object] = {"kind": "label_map", "labels": [{"value": 1, "name": "liver"}]}
+    masks = [
+        "lobes",
+        "regrouped",
+        "region_Lesion",
+        "instances_nifti",
+        "warped_segmentation",
+        "baseline_mask",
+        "followup_mask",
+        "mask_nifti",
+    ]
+    result = JobResult(
+        {
+            **{role: role + ".nii.gz" for role in masks},
+            "mask": "mask.npz",
+            "report": str(report),
+            "warped_moving": "warp.nii.gz",
+            "aligned_baseline": "base.nii",
+            "posteriors": "post.nii.gz",
+            "probabilities": "probs.npz",
+            "displacement_field": "field.nii.gz",
+            "other": "other.csv",
+            "measurements_csv": "measurements.csv",
+            "warp": "displacement.nii",
+            "matrix": "matrix.npy",
+            "detections": "nodules.json",
+        },
+        {
+            **dict.fromkeys(masks, labels),
+            "mask": labels,
+            "warp": {"kind": "transform"},
+            "matrix": {"kind": "transform"},
+        },
+    )
+    artifacts = extract_artifacts(result)
+    assert [m.role for m in artifacts.masks] == ["mask_nifti", *masks[:-1]]
+    assert [m.role for m in artifacts.masks if m.is_primary] == ["mask_nifti"]
+    term = artifacts.masks[0].labels[1].terminology
+    assert term is not None and term.type_meaning == "Liver"
+    assert [v.role for v in artifacts.volumes] == [
+        "warped_moving",
+        "aligned_baseline",
+        "posteriors",
+    ]
+    assert [t.role for t in artifacts.transforms] == ["displacement_field", "warp"]
+    assert [t.role for t in artifacts.tables] == ["other", "measurements_csv"]
+    assert artifacts.detections_path == "nodules.json"
+    assert artifacts.report_text == "Measurements"
+
+
+def test_report_errors_do_not_hide_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = tmp_path / "report.txt"
+    report.write_bytes(b"scan \xff")
+    job = JobResult({"report": str(report), "mask": "mask.nii.gz"}, {})
+    artifacts = extract_artifacts(job)
+    assert artifacts.report_text == "scan \ufffd" and artifacts.masks[0].is_primary
+
+    def unreadable(*args: object, **kwargs: object) -> str:
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    artifacts = extract_artifacts(job)
+    assert artifacts.report_text is None and artifacts.masks[0].is_primary
+
+
+def test_sam_instances_are_separate_from_the_primary_union_and_physical_boxes() -> None:
+    meta: dict[str, object] = {"kind": "binary_mask", "coordinate_space": "pixel"}
+    artifacts = extract_artifacts(
+        JobResult(
+            {"mask": "masks.npy", "union_mask": "union.png", "detections": "prediction.json"},
+            {"mask": meta, "union_mask": meta},
+        ),
+        "sam3",
+    )
+    union, stack = artifacts.masks
+    assert union.is_primary and not union.is_npy_instances
+    assert stack.is_npy_instances and not stack.is_primary
+    assert artifacts.detections_path is None
+
+
+def test_detections_already_use_world_ras(tmp_path: Path) -> None:
+    path = tmp_path / "detections.json"
+    data: dict[str, object] = {
+        "schema_version": "medmlx.detections.v1",
+        "coordinate_convention": "nifti_ras",
+        "coordinate_space": "image_physical",
+        "box_mode": "cccwhd",
+        "units": "mm",
+        "classes": {"0": "nodule"},
+        "detections": [{"box": [-7, 4, 0, 2, 3, 4], "score": 0.8, "label": 0}],
+    }
+    path.write_text(json.dumps(data))
+    assert parse_detections_file(path) == [DetectionBox((-7, 4, 0), (2, 3, 4), 0.8, "nodule")]
+    path.write_text(json.dumps({**data, "coordinate_convention": "dicom_patient_lps"}))
+    with pytest.raises(MedMLXError, match="RAS"):
+        parse_detections_file(path)
+    path.write_text(json.dumps({**data, "detections": [{"box": [1, 2, 3, 4], "score": 1}]}))
+    with pytest.raises(MedMLXError, match="detection 0"):
+        parse_detections_file(path)
+
+
+def test_nninteractive_session_and_batch_coordinates() -> None:
+    assert nninteractive_point_args([3, 2, 1], False, "out", image_path="scan.nii") == {
+        "point": [3, 2, 1],
+        "label": 0,
+        "output_dir": "out",
+        "overwrite": True,
+        "image_path": "scan.nii",
+    }
+    assert nninteractive_box_args((1, 4, 3), (8, 4, 5), True, "out") == {
+        "box": [[1, 9], [4, 5], [3, 6]],
+        "label": 1,
+        "output_dir": "out",
+        "overwrite": True,
+    }
+    with pytest.raises(ValueError, match="single-slice"):
+        nninteractive_box_args((1, 2, 3), (4, 5, 6), True, "out")
+    assert nninteractive_batch_args([(5, 6, 7, 1)]) == {
+        "points_voxels": [[5, 6, 7]],
+        "point_labels": [1],
+    }
+    assert nninteractive_batch_args(
+        [(1, 2, 3, 0)], [((1, 9), (4, 5), (3, 6), 1)], [("s.nii", 1)], [("l.nii", 0)]
+    ) == {
+        "prompts": [
+            {"point": [1, 2, 3], "label": 0},
+            {"box": [[1, 9], [4, 5], [3, 6]], "label": 1},
+            {"scribble_path": "s.nii", "label": 1},
+            {"lasso_path": "l.nii", "label": 0},
+        ]
+    }
+
+
+def test_pixel_normalized_and_voxel_prompts() -> None:
+    assert medsam2_prompt_args(points_xy=[(40, 10, 1)], box_xyxy=(4, 5, 7, 8), frame_index=13) == {
+        "points_xy_pixels": [[40, 10]],
+        "point_labels": [1],
+        "box_xyxy_pixels": [4, 5, 7, 8],
+        "frame_index": 13,
+    }
+    assert vista3d_prompt_args([(7, 8, 9, 3)]) == {
+        "interactive": True,
+        "points": [[7, 8, 9]],
+        "point_labels": [3],
+    }
+    assert sam3_prompt_args(
+        width=200,
+        height=50,
+        points_xy=[(100, 10, True), (40, 20, False)],
+        box_xyxy=(20, 5, 60, 15),
+        box_label=False,
+    ) == {
+        "point_xy_normalized": [[0.5, 0.2], [0.2, 0.4]],
+        "point_label": [True, False],
+        "box_cxcywh_normalized": [0.2, 0.2, 0.2, 0.2],
+        "box_label": False,
+    }
+    with pytest.raises(ValueError):
+        sam3_prompt_args(width=0, height=5)
+
+
+def test_runtime_readiness_preflight_and_setup() -> None:
+    calls: list[dict[str, object]] = []
+
+    def readiness(args: dict[str, object]) -> dict[str, object]:
+        calls.append(args)
+        first = args["offset"] == 0
+        return _text(
+            {
+                "has_more": first,
+                "models": [
+                    {
+                        "id": "a" if first else "b",
+                        "runtime_ready": first,
+                        "weights": {"source": "download"},
+                        "reason": None if first else "blocked",
+                        "setup_hint": "install",
+                        "memory": {
+                            "fits": False,
+                            "effective_peak_memory_gb": 11,
+                            "available_gb": 8,
+                            "peak_memory_gb": 7,
+                        },
+                    }
+                ],
+            }
+        )
+
+    def listing(args: dict[str, object]) -> dict[str, object]:
+        calls.append(args)
+        return _text({"models": [{"id": "a", "task": "workflow"}]})
+
+    tools: dict[str, Tool] = {
+        "list_models": listing,
+        "runtime_info": lambda _: _text(
+            {
+                "root": "/root",
+                "packages": {"medmlx-core": "0.3.15"},
+                "mlx": {"usable": True, "device_info": {"device_name": "Apple test GPU"}},
+                "memory": {"total_gb": 16, "available_gb": 8},
+            }
+        ),
+        "model_readiness": readiness,
+        "check_run": lambda _: _text({"run_ready": None, "reason": "Unconfirmed SUV"}),
+        "setup_model": lambda _: _text({"state": "running", "job_id": "j1"}),
+        "get_job": lambda _: _text({"state": "completed", "job_id": "j1", "result": {}}),
+    }
+    with _server(tools) as endpoint:
+        client = McpHttpClient(endpoint)
+        assert client.has_model("a")
+        assert "task" not in calls.pop()
+        assert client.runtime_info() == RuntimeInfo(
+            "/root", "0.18.0", True, "Apple test GPU", 16, 8, True
+        )
+        rows = client.model_readiness(["a", "b"])
+        assert calls == [
+            {"full": True, "limit": 200, "offset": offset, "model_ids": ["a", "b"]}
+            for offset in range(2)
+        ]
+        assert rows["a"] == ModelReadinessInfo("a", True, "download", False, 11, 8, None, "install")
+        assert rows["b"].reason == "blocked"
+        assert client.check_run("a", {}) == RunCheckResult(None, "Unconfirmed SUV")
+        assert client.setup_model("a", threading.Event(), lambda _t, _f: None) == JobResult({}, {})
+
+
+def test_interactive_session_round_trip_and_output_errors() -> None:
+    calls: list[dict[str, object]] = []
+
+    def step(args: dict[str, object]) -> dict[str, object]:
+        calls.append(args)
+        if args["method"] == "run":
+            return _text(
+                {
+                    "ok": True,
+                    "result": {
+                        "outputs": {"mask": "out.nii"},
+                        "artifacts": {"mask": {"kind": "binary_mask"}},
+                        "details": {"mirroring_axes": []},
+                    },
+                }
+            )
+        if args["method"] == "refine":
+            return _text({"ok": True, "outputs_error": "publication failed"})
+        return _text({"ok": False, "error": {"message": "bad step", "hint": "choose run"}})
+
+    tools: dict[str, Tool] = {
+        "open_session": lambda _: _text(
+            {
+                "session_id": "s",
+                "job_id": "j",
+                "model_id": "m",
+                "methods": ["run", "refine"],
+                "load_seconds": 2,
+                "idle_timeout_seconds": 120,
+            }
+        ),
+        "session_step": step,
+        "close_session": lambda args: _text({"session_id": args["session_id"], "closed": True}),
+    }
+    with _server(tools) as endpoint:
+        client = McpHttpClient(endpoint)
+        session = client.open_session("m", {"precision": "fp32"}, idle_timeout_seconds=120)
+        assert session == SessionInfo("s", "j", "m", ("run", "refine"), 2, 120)
+        result = client.session_step(session.session_id, arguments={"image_path": "scan.nii"})
+        assert calls == [
+            {"session_id": "s", "method": "run", "arguments": {"image_path": "scan.nii"}}
+        ]
+        assert result == JobResult(
+            {"mask": "out.nii"}, {"mask": {"kind": "binary_mask"}}, mirroring_used=False
+        )
+        with pytest.raises(MedMLXError, match="bad step\nchoose run"):
+            client.session_step("s", "unsupported")
+        with pytest.raises(MedMLXError, match="publication failed"):
+            client.session_step("s", "refine")
+        client.close_session("s")
+    with pytest.raises(MedMLXError, match="publication failed"):
+        parse_job({"state": "completed", "outputs_error": "publication failed"})
+
+
+def test_measure_existing_mask_with_or_without_intensity_scan() -> None:
+    option = parse_model_details({"id": "measure"}).options[0]
+    assert build_run_arguments(
+        option, {"mask_path": "labels.nii"}, "out", extra={"mode": "fast"}
+    ) == {
+        "mask_path": "labels.nii",
+        "output_dir": "out",
+    }
+    assert build_run_arguments(
+        option, {"image_path": "scan.nii"}, "out", {"mask_path": "labels.nii"}
+    ) == {
+        "image_path": "scan.nii",
+        "mask_path": "labels.nii",
+        "output_dir": "out",
+    }
+    with pytest.raises(MedMLXError, match="Scan"):
+        build_run_arguments(option, {}, "out")
+
+
+def test_manual_weights_do_not_imply_automatic_setup() -> None:
+    assert not parse_model_details({"id": "nnunet", "requires_weights": True}).setup_supported
+
+
+def test_mask_priority_when_output_metadata_is_missing() -> None:
+    result = JobResult({"instances_nifti": "instances.nii.gz", "mask_nifti": "labels.nii.gz"}, {})
+    masks = extract_artifacts(result, "biomedparse-v2").masks
+    assert masks[0].role == "mask_nifti" and masks[0].is_primary

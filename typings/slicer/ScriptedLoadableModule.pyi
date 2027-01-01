@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Protocol
 
 import qt
+import slicer
 
 class ModuleParent(Protocol):
     title: str
@@ -11,6 +12,7 @@ class ModuleParent(Protocol):
     contributors: list[str]
     helpText: str
     acknowledgementText: str
+    hidden: bool
 
 class ScriptedLoadableModule:
     parent: ModuleParent
@@ -26,6 +28,7 @@ class ScriptedLoadableModuleWidget:
 
 class ScriptedLoadableModuleLogic:
     def __init__(self, parent: object = None) -> None: ...
+    def getParameterNode(self) -> slicer.vtkMRMLScriptedModuleNode: ...
 
 class ScriptedLoadableModuleTest:
     def setUp(self) -> None: ...

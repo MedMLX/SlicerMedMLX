@@ -6,9 +6,9 @@ Nothing here touches Slicer, VTK or Qt; call it from a worker thread.
 
 from __future__ import annotations
 
-import colorsys
 import http.client
 import json
+import math
 import os
 import re
 import threading
@@ -21,8 +21,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, cast
 
+from MedMLXLib.colors import (
+    TerminologyInfo,
+    anatomical_color,
+    fallback_color,
+    terminology_for_label,
+)
+from MedMLXLib.models import guide_for
+
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:8766"
 _MCP_PROTOCOL_VERSION = "2025-11-25"
@@ -55,6 +63,7 @@ class LabelInfo:
     value: int
     name: str
     color: tuple[float, float, float]
+    terminology: TerminologyInfo | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +94,7 @@ class InputOption:
     title: str
     images: tuple[ImageSlot, ...]
     arguments: dict[str, object] = field(default_factory=lambda: {})
+    mask_alternative: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +119,14 @@ class ModelDetails:
     label_count: int
     single_label: str | None = None
     supports_mirroring: bool = False
+    task: str = "segmentation"
+    cohort_supported: bool = False
+    setup_supported: bool = False
+    optional_image_slots: tuple[ImageSlot, ...] = ()
+
+    @property
+    def supports_2d(self) -> bool:
+        return guide_for(self.id).supports_2d
 
     def run_options(self, text: str, *, mirroring: bool = False) -> dict[str, object]:
         """Set mirroring explicitly so the worker cannot default to test-time flips."""
@@ -123,7 +141,7 @@ class ModelDetails:
     @property
     def uses_pixels(self) -> bool:
         """These runners take a single image in pixel coordinates."""
-        return self.id in {"flexible-unet", "flexray", "sam3"}
+        return guide_for(self.id).requires_2d
 
 
 @dataclass(frozen=True)
@@ -134,6 +152,98 @@ class JobResult:
     artifacts: dict[str, dict[str, object]]
     log_tail: str = ""
     mirroring_used: bool | None = None
+
+
+@dataclass(frozen=True)
+class ModelReadinessInfo:
+    model_id: str
+    runtime_ready: bool
+    weights_source: str
+    fits_memory: bool | None
+    peak_memory_gb: float | None
+    available_gb: float | None
+    reason: str | None = None
+    setup_hint: str | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeInfo:
+    root: str
+    version: str | None
+    mlx_usable: bool
+    device_name: str
+    total_memory_gb: float | None
+    available_memory_gb: float | None
+    restrict_paths: bool = False
+
+
+@dataclass(frozen=True)
+class RunCheckResult:
+    run_ready: bool | None
+    reason: str | None
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MaskArtifact:
+    role: str
+    path: str
+    name: str
+    labels: dict[int, LabelInfo]
+    is_npy_instances: bool = False
+    is_primary: bool = False
+    is_npz_masks: bool = False
+
+
+@dataclass(frozen=True)
+class VolumeArtifact:
+    role: str
+    path: str
+    name: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class TransformArtifact:
+    role: str
+    path: str
+    name: str
+
+
+@dataclass(frozen=True)
+class TableArtifact:
+    role: str
+    path: str
+    name: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class DetectionBox:
+    center_ras: tuple[float, float, float]
+    size_mm: tuple[float, float, float]
+    score: float
+    label: str
+
+
+@dataclass(frozen=True)
+class RunArtifacts:
+    masks: tuple[MaskArtifact, ...]
+    volumes: tuple[VolumeArtifact, ...]
+    transforms: tuple[TransformArtifact, ...]
+    tables: tuple[TableArtifact, ...]
+    detections_path: str | None = None
+    report_text: str | None = None
+
+
+@dataclass(frozen=True)
+class SessionInfo:
+    session_id: str
+    job_id: str
+    model_id: str
+    methods: tuple[str, ...]
+    load_seconds: float
+    idle_timeout_seconds: float
 
 
 def _obj(value: object) -> dict[str, object]:
@@ -162,8 +272,16 @@ def normalize_mcp_url(endpoint: str) -> str:
     parts = urllib.parse.urlsplit(raw)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ValueError(f"Unsupported MedMLX endpoint URL: {endpoint!r}")
+    host = parts.hostname
+    if host not in ("127.0.0.1", "localhost", "::1") or parts.username is not None:
+        raise ValueError(
+            "MedMLX endpoint must use a loopback address (127.0.0.1, localhost, or ::1)"
+        )
+    authority = "[::1]" if host == "::1" else host
+    if parts.port is not None:
+        authority += f":{parts.port}"
     path = parts.path.rstrip("/") or "/mcp"
-    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    return urllib.parse.urlunsplit((parts.scheme, authority, path, "", ""))
 
 
 def parse_extra_arguments(text: str) -> dict[str, object]:
@@ -190,11 +308,8 @@ def parse_text_value(text: str) -> object:
     return stripped
 
 
-def color_for_label(value: int) -> tuple[float, float, float]:
-    """Deterministic, well-separated RGB color for a label value."""
-    hue = (value * 0.6180339887498949) % 1.0
-    r, g, b = colorsys.hsv_to_rgb(hue, 0.75 if value % 2 else 0.9, 0.95 if value % 3 else 0.8)
-    return (round(r, 4), round(g, 4), round(b, 4))
+def color_for_label(value: int, name: str = "") -> tuple[float, float, float]:
+    return anatomical_color(name, value) if name else fallback_color(value)
 
 
 def matches_acquisition(name: str, title: str) -> bool:
@@ -226,8 +341,45 @@ def parse_model_details(payload: Mapping[str, object]) -> ModelDetails:
     with an image or video/folder choice, Slicer supplies the single image.
     """
     parameters = [_obj(p) for p in _list(payload.get("parameters"))]
+    model_id = str(payload.get("id") or "")
     options: list[InputOption] = []
-    for requirement in _list(payload.get("input_requirements")):
+    optional_slots: tuple[ImageSlot, ...] = ()
+    # Registration modalities are explicit controls. Provider option selectors
+    # would otherwise replace the selected modalities in build_run_arguments.
+    if model_id in {"unigradicon", "multigradicon"}:
+        options.append(
+            InputOption(
+                "Registration",
+                (
+                    ImageSlot("moving_path", "Moving", ""),
+                    ImageSlot("fixed_path", "Fixed", ""),
+                ),
+            )
+        )
+        optional_slots = (ImageSlot("moving_segmentation_path", "Moving mask", ""),)
+    elif model_id == "measure":
+        options.append(
+            InputOption(
+                "Scan", (ImageSlot("image_path", "Scan", ""),), mask_alternative="mask_path"
+            )
+        )
+        optional_slots = (ImageSlot("mask_path", "Existing mask", ""),)
+    elif model_id == "compare-scans":
+        options.append(
+            InputOption(
+                "Scans",
+                (
+                    ImageSlot("baseline_path", "Baseline", ""),
+                    ImageSlot("followup_path", "Follow-up", ""),
+                ),
+            )
+        )
+    elif model_id == "nninteractive":
+        optional_slots = (ImageSlot("initial_mask_path", "Initial mask", ""),)
+    elif model_id == "medsam2":
+        optional_slots = (ImageSlot("prompt_mask_path", "Prompt mask", ""),)
+    requirements = [] if options else _list(payload.get("input_requirements"))
+    for requirement in requirements:
         item = _obj(requirement)
         images = _obj(item.get("images"))
         slots = tuple(
@@ -297,7 +449,13 @@ def parse_model_details(payload: Mapping[str, object]) -> ModelDetails:
         else None
     )
     return ModelDetails(
-        id=str(payload.get("id") or ""),
+        id=model_id,
+        task=str(payload.get("task") or "segmentation"),
+        cohort_supported=bool(payload.get("cohort_supported", payload.get("cohort"))),
+        # In 0.18 requires_weights includes manual installations. Only readiness
+        # (weights.source) can establish downloadability if this flag is absent.
+        setup_supported=payload.get("setup_supported") is True,
+        optional_image_slots=optional_slots,
         label=str(payload.get("label") or payload.get("id") or ""),
         summary=str(payload.get("summary") or ""),
         options=tuple(options),
@@ -328,8 +486,17 @@ def build_run_arguments(
     ``arguments["image_paths"]["t1"]``.
     """
     arguments: dict[str, object] = {**(extra or {}), **option.arguments, **(parameters or {})}
+    mask_key = option.mask_alternative
+    if mask_key and mask_key in images:
+        arguments[mask_key] = images[mask_key]
+    measuring_mask = bool(mask_key and arguments.get(mask_key))
+    if measuring_mask:
+        # Existing masks bypass segmentation. MedMLX rejects a resolution tier here.
+        arguments.pop("mode", None)
     for slot in option.images:
         if slot.key not in images:
+            if measuring_mask:
+                continue
             raise MedMLXError(f"Select a volume for {slot.title}")
         head, _, tail = slot.key.partition(".")
         if tail:
@@ -342,6 +509,10 @@ def build_run_arguments(
     return arguments
 
 
+# BioMedParse also publishes instance IDs. Prefer the prompt labels.
+_MASK_PRIORITY = {"mask": 0, "mask_nifti": 1, "union_mask": 2}
+
+
 def select_mask(result: JobResult) -> tuple[str, str]:
     """Prefer the primary mask among the label images Slicer can load."""
     roles = [
@@ -351,9 +522,7 @@ def select_mask(result: JobResult) -> tuple[str, str]:
         and role in result.outputs
         and not result.outputs[role].lower().endswith((".npy", ".npz"))
     ]
-    # BioMedParse also publishes instance IDs. Prefer the prompt labels.
-    priority = {"mask": 0, "mask_nifti": 1, "union_mask": 2}
-    roles.sort(key=lambda role: priority.get(role, 3))
+    roles.sort(key=lambda role: _MASK_PRIORITY.get(role, 3))
     if not roles:
         raise MedMLXError("The run produced no label map or binary mask that Slicer can load.")
     return roles[0], result.outputs[roles[0]]
@@ -362,7 +531,7 @@ def select_mask(result: JobResult) -> tuple[str, str]:
 def label_infos(result: JobResult, role: str) -> dict[int, LabelInfo]:
     """Names from the artifact's ``labels`` list (nonzero values) with deterministic colors."""
     infos: dict[int, LabelInfo] = {}
-    for entry in _list(result.artifacts[role].get("labels")):
+    for entry in _list(result.artifacts.get(role, {}).get("labels")):
         item = _obj(entry)
         value, name = item.get("value"), item.get("name")
         if (
@@ -371,7 +540,10 @@ def label_infos(result: JobResult, role: str) -> dict[int, LabelInfo]:
             and value > 0
             and (isinstance(name, str) and name.strip())
         ):
-            infos[value] = LabelInfo(value, name.strip(), color_for_label(value))
+            name = name.strip()
+            infos[value] = LabelInfo(
+                value, name, anatomical_color(name, value), terminology_for_label(name)
+            )
     return infos
 
 
@@ -392,6 +564,12 @@ def parse_job(payload: dict[str, object]) -> JobResult:
         raise MedMLXError(text)
     if state != "completed":
         raise MedMLXError(f"Unexpected MedMLX job state: {state!r}")
+    return _parse_result(payload)
+
+
+def _parse_result(payload: Mapping[str, object]) -> JobResult:
+    if payload.get("outputs_error"):
+        raise MedMLXError(str(payload["outputs_error"]))
     result = _obj(payload.get("result"))
     outputs = {
         role: path
@@ -594,9 +772,9 @@ class McpHttpClient:
     def ping(self, timeout: float = 2.0) -> bool:
         """Whether a MedMLX server answers at this endpoint.
 
-        Probes without credentials first so another program on the same port never
-        receives the bearer token. Only sends the token after an MCP Bearer 401
-        challenge pointing to the protected-resource metadata endpoint.
+        Probe without credentials, then retry with the token only after an MCP
+        Bearer 401 challenge. This avoids sending credentials to unrelated listeners.
+        A local process can imitate the challenge, so it does not prove server identity.
         """
         try:
             tools = self._request("tools/list", {}, timeout, authenticate=False)
@@ -628,15 +806,15 @@ class McpHttpClient:
         params: dict[str, object] = {"name": name, "arguments": dict(arguments)}
         return _tool_payload(self._request("tools/call", params, timeout, on_progress))
 
-    def list_models(self, task: str = "segmentation") -> list[ModelInfo]:
+    def list_models(self, task: str | None = "segmentation") -> list[ModelInfo]:
         """Installed models for ``task``, across server pages."""
         models: list[ModelInfo] = []
+        arguments: dict[str, object] = {"limit": 200, "verbose": True}
+        if task is not None:
+            arguments["task"] = task
+        offset = 0
         while True:
-            page = self.call_tool(
-                "list_models",
-                {"task": task, "limit": 200, "offset": len(models), "verbose": True},
-                timeout=60.0,
-            )
+            page = self.call_tool("list_models", {**arguments, "offset": offset}, timeout=60.0)
             rows = [_obj(row) for row in _list(page.get("models"))]
             models += [
                 ModelInfo(
@@ -652,6 +830,155 @@ class McpHttpClient:
             ]
             if not rows or not page.get("has_more"):
                 return models
+            offset += len(rows)
+
+    def has_model(self, model_id: str, *, task: str | None = None) -> bool:
+        return any(model.id == model_id for model in self.list_models(task))
+
+    def runtime_info(self, timeout: float = 15.0) -> RuntimeInfo:
+        payload = self.call_tool("runtime_info", {}, timeout=timeout)
+        mlx = _obj(payload.get("mlx"))
+        memory = _obj(payload.get("memory"))
+        version = payload.get("version") or _obj(payload.get("packages")).get("medmlx")
+        restricted = payload.get("restrict_paths") is True
+        if version is None and "restrict_paths" not in payload:
+            # 0.18 reports only mlx, medmlx-core and mcp package versions. The
+            # server's own version and path policy are in the MCP handshake.
+            hello = self._request(
+                "initialize",
+                {
+                    "protocolVersion": _MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "SlicerMedMLX", "version": "0.1.0"},
+                },
+                timeout,
+            )
+            version = _obj(hello.get("serverInfo")).get("version")
+            restricted = "Path arguments outside this root are rejected" in str(
+                hello.get("instructions") or ""
+            )
+        return RuntimeInfo(
+            str(payload.get("root") or ""),
+            str(version) if version else None,
+            mlx.get("usable") is True,
+            str(_obj(mlx.get("device_info")).get("device_name") or ""),
+            _number(memory.get("total_gb")),
+            _number(memory.get("available_gb")),
+            restricted,
+        )
+
+    def model_readiness(
+        self,
+        model_ids: Sequence[str] | None = None,
+        *,
+        full: bool = True,
+        timeout: float = 60.0,
+    ) -> dict[str, ModelReadinessInfo]:
+        arguments: dict[str, object] = {"limit": 200, "full": full}
+        if model_ids is not None:
+            arguments["model_ids"] = list(model_ids)
+        models: dict[str, ModelReadinessInfo] = {}
+        offset = 0
+        while True:
+            page = self.call_tool(
+                "model_readiness", {**arguments, "offset": offset}, timeout=timeout
+            )
+            rows = _list(page.get("models"))
+            for item in rows:
+                row = _obj(item)
+                model_id = str(row["id"])
+                memory = _obj(row.get("memory"))
+                fits = memory.get("fits")
+                peak = _number(memory.get("effective_peak_memory_gb"))
+                models[model_id] = ModelReadinessInfo(
+                    model_id,
+                    row.get("runtime_ready") is True,
+                    str(_obj(row.get("weights")).get("source") or ""),
+                    fits if isinstance(fits, bool) else None,
+                    peak if peak is not None else _number(memory.get("peak_memory_gb")),
+                    _number(memory.get("available_gb")),
+                    str(row.get("reason") or "") or None,
+                    str(row.get("setup_hint") or "") or None,
+                )
+            if not rows or not page.get("has_more"):
+                return models
+            offset += len(rows)
+
+    def setup_model(self, model_id: str, cancel: threading.Event, on_status: Status) -> JobResult:
+        if cancel.is_set():
+            raise MedMLXCancelledError("The MedMLX setup was cancelled")
+        job = self.call_tool("setup_model", {"model_id": model_id}, timeout=120.0)
+        return self.wait(job, cancel, on_status)
+
+    def check_run(
+        self,
+        model_id: str,
+        arguments: Mapping[str, object],
+        timeout: float = 30.0,
+    ) -> RunCheckResult:
+        payload = self.call_tool(
+            "check_run",
+            {"model_id": model_id, "arguments": dict(arguments)},
+            timeout=timeout,
+        )
+        ready = payload.get("run_ready")
+        return RunCheckResult(
+            ready if isinstance(ready, bool) else None,
+            str(payload.get("reason") or "") or None,
+            tuple(str(warning) for warning in _list(payload.get("warnings"))),
+        )
+
+    def open_session(
+        self,
+        model_id: str,
+        preparation: Mapping[str, object] | None = None,
+        *,
+        idle_timeout_seconds: float = 300.0,
+        timeout: float = 300.0,
+    ) -> SessionInfo:
+        arguments: dict[str, object] = {
+            "model_id": model_id,
+            "idle_timeout_seconds": idle_timeout_seconds,
+        }
+        if preparation is not None:
+            arguments["preparation"] = dict(preparation)
+        row = self.call_tool("open_session", arguments, timeout=timeout)
+        return SessionInfo(
+            str(row["session_id"]),
+            str(row["job_id"]),
+            str(row["model_id"]),
+            tuple(str(method) for method in _list(row.get("methods"))),
+            _number(row.get("load_seconds")) or 0.0,
+            _number(row.get("idle_timeout_seconds")) or idle_timeout_seconds,
+        )
+
+    def session_step(
+        self,
+        session_id: str,
+        method: str = "run",
+        arguments: Mapping[str, object] | None = None,
+        *,
+        timeout: float = 300.0,
+    ) -> JobResult:
+        row = self.call_tool(
+            "session_step",
+            {
+                "session_id": session_id,
+                "method": method,
+                "arguments": dict(arguments or {}),
+            },
+            timeout=timeout,
+        )
+        if row.get("ok") is not True:
+            error = _obj(row.get("error"))
+            message = str(error.get("message") or "The MedMLX session step failed")
+            if error.get("hint"):
+                message += f"\n{error['hint']}"
+            raise MedMLXError(message)
+        return _parse_result(row)
+
+    def close_session(self, session_id: str, *, timeout: float = 30.0) -> None:
+        self.call_tool("close_session", {"session_id": session_id}, timeout=timeout)
 
     def describe(self, model_id: str) -> ModelDetails:
         """The model's inputs, prompts, memory and label count."""
@@ -724,3 +1051,265 @@ def run_model(
     job = client.start(model_id, arguments)
     on_status("Running", None)
     return client.wait(job, cancel, on_status)
+
+
+_MASK_ROLES = frozenset(
+    {
+        "mask",
+        "mask_nifti",
+        "union_mask",
+        "regrouped",
+        "lobes",
+        "instances_nifti",
+        "warped_segmentation",
+        "baseline_mask",
+        "followup_mask",
+    }
+)
+_VOLUME_ROLES = frozenset({"warped_moving", "aligned_baseline", "probabilities", "posteriors"})
+
+
+def extract_artifacts(result: JobResult, model_id: str = "") -> RunArtifacts:
+    """Group outputs for import. Keep SAM 3 pixel detections separate from RAS boxes."""
+    mask_roles: list[str] = []
+    volumes: list[VolumeArtifact] = []
+    transforms: list[TransformArtifact] = []
+    tables: list[TableArtifact] = []
+    reports: list[str] = []
+    detections = None
+    for role, path in result.outputs.items():
+        meta = result.artifacts.get(role, {})
+        kind = str(meta.get("kind") or "")
+        name = role.replace("_", " ").capitalize()
+        lower = path.lower()
+        nifti = lower.endswith((".nii", ".nii.gz"))
+        instances = model_id == "sam3" and Path(path).name.lower() == "masks.npy"
+        # Only the 2D BioMedParse result needs the archive. Volume runs also
+        # expose the same prompt labels in physical space as mask_nifti.
+        prompt_archive = (
+            model_id.startswith("biomedparse")
+            and role == "mask"
+            and lower.endswith(".npz")
+            and "mask_nifti" not in result.outputs
+        )
+        if lower.endswith(".csv"):
+            tables.append(TableArtifact(role, path, name, kind or "table"))
+        elif lower.endswith(".txt") or (role == "report" and not lower.endswith(".json")):
+            report = Path(path)
+            with suppress(OSError):
+                if report.is_file() and not report.is_symlink():
+                    reports.append(report.read_text(encoding="utf-8", errors="replace"))
+        elif role == "detections" and lower.endswith(".json"):
+            if model_id != "sam3" and meta.get("coordinate_space") != "pixel":
+                detections = path
+        elif nifti and (kind == "transform" or role == "displacement_field"):
+            transforms.append(TransformArtifact(role, path, name))
+        elif nifti and (role in _VOLUME_ROLES or role.endswith("_probabilities")):
+            volumes.append(VolumeArtifact(role, path, name, kind or role))
+        elif (
+            instances
+            or prompt_archive
+            or (
+                (nifti or lower.endswith((".png", ".nrrd", ".mha", ".mhd")))
+                and (
+                    kind in ("label_map", "binary_mask")
+                    or role in _MASK_ROLES
+                    or (role.startswith("region_") and not kind)
+                )
+            )
+        ):
+            mask_roles.append(role)
+    # A provider can omit artifact metadata. Apply select_mask's order even
+    # when a role alone identified the image. NPY instances follow the union.
+    mask_roles.sort(
+        key=lambda role: (
+            result.outputs[role].lower().endswith(".npy"),
+            _MASK_PRIORITY.get(role, 3),
+        )
+    )
+    masks = tuple(
+        MaskArtifact(
+            role,
+            result.outputs[role],
+            role.replace("_", " ").capitalize(),
+            label_infos(result, role),
+            is_npy_instances=result.outputs[role].lower().endswith(".npy"),
+            is_primary=i == 0,
+            is_npz_masks=result.outputs[role].lower().endswith(".npz"),
+        )
+        for i, role in enumerate(mask_roles)
+    )
+    return RunArtifacts(
+        masks,
+        tuple(volumes),
+        tuple(transforms),
+        tuple(tables),
+        detections,
+        "\n\n".join(reports) or None,
+    )
+
+
+def parse_detections_file(path: Path) -> list[DetectionBox]:
+    """Read center/size boxes already expressed in NIfTI RAS millimeters."""
+    try:
+        data = _obj(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as error:
+        raise MedMLXError(f"Cannot read detections: {error}") from error
+    if (
+        data.get("schema_version") != "medmlx.detections.v1"
+        or data.get("coordinate_space", "image_physical") != "image_physical"
+        or data.get("coordinate_convention", "nifti_ras") != "nifti_ras"
+        or data.get("box_mode", "cccwhd") != "cccwhd"
+        or data.get("units", "mm") != "mm"
+        or not isinstance(data.get("detections"), list)
+    ):
+        raise MedMLXError("Expected medmlx.detections.v1 center/size boxes in RAS mm.")
+    classes = _obj(data.get("classes"))
+    boxes: list[DetectionBox] = []
+    for i, row in enumerate(_list(data["detections"])):
+        item = _obj(row)
+        fields = _list(item.get("box"))
+        values = [n for v in fields if (n := _number(v)) is not None and math.isfinite(n)]
+        score = _number(item.get("score"))
+        if (
+            len(fields) != 6
+            or len(values) != 6
+            or min(values[3:]) <= 0
+            or score is None
+            or not math.isfinite(score)
+        ):
+            raise MedMLXError(f"Invalid box or score at detection {i}.")
+        x, y, z, w, h, d = values
+        label = str(item.get("label", "nodule"))
+        boxes.append(DetectionBox((x, y, z), (w, h, d), score, str(classes.get(label, label))))
+    return boxes
+
+
+def _ijk(coords: Sequence[int]) -> list[int]:
+    if len(coords) != 3 or any(type(v) is not int or v < 0 for v in coords):
+        raise ValueError("Expected three nonnegative integer voxel indices.")
+    return list(coords)
+
+
+def _slice_box(bounds: Sequence[tuple[int, int]]) -> list[list[int]]:
+    if any(lo < 0 or lo >= hi for lo, hi in bounds) or not any(hi - lo == 1 for lo, hi in bounds):
+        raise ValueError("A single-slice box must span one voxel along at least one axis.")
+    return [list(pair) for pair in bounds]
+
+
+def _prompt_output(
+    positive: bool, output_dir: str, image_path: str | None, overwrite: bool
+) -> dict[str, object]:
+    args: dict[str, object] = {
+        "label": int(positive),
+        "output_dir": output_dir,
+        "overwrite": overwrite,
+    }
+    if image_path is not None:
+        args["image_path"] = image_path
+    return args
+
+
+def nninteractive_point_args(
+    point_ijk: Sequence[int],
+    positive: bool,
+    output_dir: str,
+    *,
+    image_path: str | None = None,
+    overwrite: bool = True,
+) -> dict[str, object]:
+    """Build one add_prompt call in stored NIfTI axis order."""
+    return {"point": _ijk(point_ijk), **_prompt_output(positive, output_dir, image_path, overwrite)}
+
+
+def nninteractive_box_args(
+    ijk_min: Sequence[int],
+    ijk_max: Sequence[int],
+    positive: bool,
+    output_dir: str,
+    *,
+    image_path: str | None = None,
+    overwrite: bool = True,
+) -> dict[str, object]:
+    """Convert inclusive IJK corners (one axis equal) to half-open voxel ranges."""
+    lower, upper = _ijk(ijk_min), _ijk(ijk_max)
+    box = _slice_box([(lower[i], upper[i] + 1) for i in range(3)])
+    return {"box": box, **_prompt_output(positive, output_dir, image_path, overwrite)}
+
+
+def nninteractive_batch_args(
+    points_ijk: Sequence[tuple[int, int, int, int]],
+    boxes: Sequence[tuple[tuple[int, int], tuple[int, int], tuple[int, int], int]] = (),
+    scribble_paths: Sequence[tuple[str, int]] = (),
+    lasso_paths: Sequence[tuple[str, int]] = (),
+) -> dict[str, object]:
+    """Build run/refine arguments. Batch boxes already contain half-open ranges."""
+    if not (boxes or scribble_paths or lasso_paths):
+        return {
+            "points_voxels": [_ijk(point[:3]) for point in points_ijk],
+            "point_labels": [point[3] for point in points_ijk],
+        }
+    prompts: list[dict[str, object]] = [
+        {"point": _ijk(point[:3]), "label": point[3]} for point in points_ijk
+    ]
+    for x, y, z, label in boxes:
+        prompts.append({"box": _slice_box((x, y, z)), "label": label})
+    for path, label in scribble_paths:
+        prompts.append({"scribble_path": path, "label": label})
+    for path, label in lasso_paths:
+        prompts.append({"lasso_path": path, "label": label})
+    return {"prompts": prompts}
+
+
+def medsam2_prompt_args(
+    *,
+    points_xy: Sequence[tuple[float, float, int]] = (),
+    box_xyxy: tuple[float, float, float, float] | None = None,
+    frame_index: int = 0,
+) -> dict[str, object]:
+    args: dict[str, object] = {"frame_index": frame_index}
+    if points_xy:
+        args["points_xy_pixels"] = [[x, y] for x, y, _ in points_xy]
+        args["point_labels"] = [label for _, _, label in points_xy]
+    if box_xyxy is not None:
+        args["box_xyxy_pixels"] = list(box_xyxy)
+    return args
+
+
+def vista3d_prompt_args(points_ijk: Sequence[tuple[int, int, int, int]]) -> dict[str, object]:
+    return {
+        "interactive": True,
+        "points": [list(point[:3]) for point in points_ijk],
+        "point_labels": [point[3] for point in points_ijk],
+    }
+
+
+def sam3_prompt_args(
+    *,
+    width: int,
+    height: int,
+    points_xy: Sequence[tuple[float, float, bool]] = (),
+    box_xyxy: tuple[float, float, float, float] | None = None,
+    box_label: bool = True,
+) -> dict[str, object]:
+    """Normalize pixel prompts to image fractions, with boxes in center/size order."""
+    if width <= 0 or height <= 0:
+        raise ValueError("Image width and height must be positive.")
+    args: dict[str, object] = {}
+    if points_xy:
+        if any(not (0 <= x <= width and 0 <= y <= height) for x, y, _ in points_xy):
+            raise ValueError("Point outside the image.")
+        args["point_xy_normalized"] = [[x / width, y / height] for x, y, _ in points_xy]
+        args["point_label"] = [label for _, _, label in points_xy]
+    if box_xyxy is not None:
+        x0, y0, x1, y1 = box_xyxy
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            raise ValueError("Expected an ordered box inside the image.")
+        args["box_cxcywh_normalized"] = [
+            (x0 + x1) / (2 * width),
+            (y0 + y1) / (2 * height),
+            (x1 - x0) / width,
+            (y1 - y0) / height,
+        ]
+        args["box_label"] = box_label
+    return args

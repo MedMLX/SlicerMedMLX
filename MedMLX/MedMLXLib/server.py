@@ -26,8 +26,8 @@ DEFAULT_PORT = 8766
 # What a medmlx installed without its mcp extra prints before it exits.
 _MISSING_MCP = ("medmlx[mcp]", "No module named 'mcp", "metadata was found for mcp")
 _MCP_HINT = (
-    "Install MedMLX with the segment and mcp extras: "
-    'uv tool install --python 3.13 "medmlx[segment,mcp]"'
+    "Install MedMLX with the segment, vision and mcp extras: "
+    'uv tool install --python 3.13 "medmlx[segment,vision,mcp]"'
 )
 
 # Runs "$@" (the server) and stops it when the parent PID or the server goes away.
@@ -74,6 +74,8 @@ class LocalServer:
         self.executable: Path | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
+        self._proc_lock = threading.Lock()
+        self._stop_requested = threading.Event()
 
     @property
     def endpoint(self) -> str:
@@ -85,7 +87,9 @@ class LocalServer:
 
     def alive(self) -> bool:
         """Whether the server answers now."""
-        if self._proc is not None and self._proc.poll() is not None:
+        with self._proc_lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is not None:
             return False
         return McpHttpClient(self.endpoint).ping()
 
@@ -94,10 +98,16 @@ class LocalServer:
     ) -> None:
         """Reuse a server on the preferred port, or start ``executable serve --http``."""
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None and self.alive():
-                return
-            if McpHttpClient(endpoint_for(self.port)).ping():
-                self.owned = False
+            with self._proc_lock:
+                proc = self._proc
+                # Reset before the first probe so _start cannot lose a stop
+                # request received while checking the port.
+                self._stop_requested.clear()
+            ready = McpHttpClient(self.endpoint).ping()
+            if cancel.is_set() or self._stop_requested.is_set():
+                raise MedMLXCancelledError("Cancelled")
+            if ready:
+                self.owned = proc is not None and proc.poll() is None
                 return
             if executable is None:
                 raise MedMLXError("MedMLX is not installed.")
@@ -122,7 +132,7 @@ class LocalServer:
         env["MEDMLX_PARENT_PID"] = str(os.getpid())
         with self.log_path.open("wb") as log:  # keep one session, so the log cannot grow forever
             log.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(command)}\n".encode())
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 ["/bin/sh", "-c", _WATCHDOG, "medmlx-watchdog", *command],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -131,16 +141,24 @@ class LocalServer:
                 cwd=self.home.root if self.home.root.is_dir() else Path.home(),
                 start_new_session=True,  # own process group, so stop() reaches every child
             )
-        self.owned = True
-        self.executable = executable
+        with self._proc_lock:
+            self._proc = proc
+            self.owned = True
+            self.executable = executable
         deadline = time.monotonic() + timeout
         client = McpHttpClient(self.endpoint)
-        while not client.ping(timeout=1.0):
-            if cancel.is_set():
+        while True:
+            ready = client.ping(timeout=1.0)
+            if cancel.is_set() or self._stop_requested.is_set():
                 self.stop()
                 raise MedMLXCancelledError("Cancelled")
-            if self._proc.poll() is not None:
-                self._proc = None
+            if ready:
+                return
+            if proc.poll() is not None:
+                with self._proc_lock:
+                    if self._proc is not proc:
+                        raise MedMLXCancelledError("Cancelled")
+                    self._proc = None
                 tail = self.log_tail()
                 message = f"The MedMLX server stopped while starting.\n{tail}"
                 if any(text in tail for text in _MISSING_MCP):
@@ -149,11 +167,13 @@ class LocalServer:
             if time.monotonic() > deadline:
                 self.stop()
                 raise MedMLXError("The MedMLX server did not start in time.\n" + self.log_tail())
-            time.sleep(0.5)
+            self._stop_requested.wait(0.5)
 
     def stop(self) -> None:
         """Stop the server if this process started it; a reused server is left running."""
-        proc, self._proc = self._proc, None
+        with self._proc_lock:
+            self._stop_requested.set()
+            proc, self._proc = self._proc, None
         if proc is None or proc.poll() is not None:
             return
         try:
@@ -171,3 +191,30 @@ class LocalServer:
         except OSError:
             return ""
         return "\n".join(text.strip().splitlines()[-lines:])
+
+
+_servers: dict[Home, LocalServer] = {}
+_servers_lock = threading.Lock()
+
+
+def shared_server(home: Home) -> LocalServer:
+    """Share launch ownership and the selected port across Slicer modules."""
+    with _servers_lock:
+        if home not in _servers:
+            _servers[home] = LocalServer(home)
+        return _servers[home]
+
+
+def staging_parent(default_temp: Path, server_root: Path | None, restrict_paths: bool) -> Path:
+    """Keep temporary exports under a restricted server's root."""
+    if not restrict_paths or server_root is None:
+        return default_temp
+    if default_temp.resolve().is_relative_to(server_root.resolve()):
+        return default_temp
+    staging = server_root / ".medmlx-slicer-tmp"
+    if staging.is_symlink():
+        raise MedMLXError(f"Refusing a symbolic link for staging: {staging}")
+    if staging.exists() and not staging.is_dir():
+        raise MedMLXError(f"The staging path is not a directory: {staging}")
+    staging.mkdir(mode=0o700, exist_ok=True)
+    return staging
